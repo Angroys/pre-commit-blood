@@ -1,0 +1,177 @@
+/// `autoupdate`: moves each `rev` to the newest tag.
+namespace precommit.update
+
+pub struct Options {
+    pub config: str
+    pub tags_only: bool
+    pub freeze: bool
+    pub repos: Vec<str>
+    pub jobs: u64
+}
+
+struct Newer { rev: str, frozen: str }
+
+/// Why a repository stays as it is; not an error of ours.
+struct Stays { why: str }
+
+fn args(dir: str, rest: Vec<str>) -> Vec<str> { precommit.store.git(precommit.words.both(["-C", dir.clone()], rest), true) }
+
+/// The newest version, from the fetched repository in `dir`.
+fn newest(s: precommit.proc.Setup, r: precommit.config.Repo, dir: str, o: Options, guard: precommit.proc.Guard) -> Newer needs { precommit.native.World } fails { precommit.fault.Failure, Stays } {
+    let (_, d) = s.long(args(dir, ["describe", "FETCH_HEAD", "--tags", if o.tags_only { "--abbrev=0" } else { "--exact" }]), "", guard)?
+    let rev = ""
+    if d.code == 0 {
+        rev = d.text().trim()
+        // Several tags can name one commit: prefer one that looks like a version.
+        if o.tags_only {
+            for tag in s.must(args(dir, ["tag", "--points-at", rev.clone()]), "", guard)?.text().split("\n") { if tag.contains(".") { rev = tag.clone(); break } }
+        }
+    } else { rev = s.must(args(dir, ["rev-parse", "FETCH_HEAD"]), "", guard)?.text().trim() }
+    let frozen = ""
+    if o.freeze {
+        let exact = s.must(args(dir, ["rev-parse", rev.clone()]), "", guard)?.text().trim()
+        if exact != rev { frozen = rev; rev = exact }
+    }
+    let (_, shown) = s.long(args(dir, ["show", "$rev:${precommit.config.MANIFEST}"]), "", guard)?
+    let path = std.path.join(dir, precommit.config.MANIFEST)
+    if shown.code == 0 { precommit.store.write(path, shown.text())? }
+    let ids: Vec<str> = try { [m.word("id") for m in precommit.config.load_manifest(path)?] } catch { precommit.config.Invalid { text, crash, .. } => {
+        if crash.len() > 0 { fail precommit.fault.unexpected(crash, text) }
+        fail Stays { why: "[${r.name}] $text" }
+    } }
+    let gone: Vec<str> = []
+    for h in r.hooks {
+        let id = h.word("id")
+        if !ids.contains(id) && !gone.contains(id) { gone.push(id) }
+    }
+    gone.sort()
+    if gone.len() > 0 { fail Stays { why: "[${r.name}] Cannot update because the update target is missing these hooks: ${std.text.join(gone, ", ")}" } }
+    Newer { rev, frozen }
+}
+
+/// One `    rev: x  # comment` line in parts.
+struct Line { indent: str, gap: str, quote: str, rest: str, end: str }
+
+fn rev_line(line: str) -> Option<Line> {
+    if !line.ends_with("\n") { return .None }
+    let body = line[0..line.len() - 1].clone()
+    let i: u64 = 0
+    while i < body.len() && blank(body.byte(i)) { i += 1 }
+    if i == 0 || !body[i..].starts_with("rev:") { return .None }
+    let j = i + 4
+    while j < body.len() && blank(body.byte(j)) { j += 1 }
+    let quote = if j < body.len() && (body.byte(j) == '\'' || body.byte(j) == '"') { body[j..j + 1].clone() } else { "" }
+    let k = j + quote.len()
+    let from = k
+    while k < body.len() && !blank(body.byte(k)) && body.byte(k) != '#' { k += 1 }
+    if k == from { return .None }
+    .Some(Line { indent: body[0..i].clone(), gap: body[i + 4..j].clone(), quote, rest: body[k..].clone(), end: "\n" })
+}
+
+fn blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = text.split("\n")
+    for i in 0..parts.len() {
+        if i + 1 < parts.len() { out.push("${parts[i]}\n") } else if parts[i].len() > 0 { out.push(parts[i].clone()) }
+    }
+    out
+}
+
+/// The configuration with new versions; `.None` when its `rev:` lines can't be told apart.
+fn rewritten(text: str, news: Vec<Option<Newer>>) -> Option<str> {
+    let lines = lines_of(text)
+    let found: Vec<u64> = []
+    for i in 0..lines.len() { if rev_line(lines[i]).is_some() { found.push(i) } }
+    if found.len() != news.len() { return .None }
+    for n in 0..news.len() {
+        if news[n] is .Some(new) && rev_line(lines[found[n]]) is .Some(l) {
+            let comment = if new.frozen.len() > 0 { "  # frozen: ${new.frozen}" } else if l.rest.trim().starts_with("# frozen:") { "" } else { l.rest.clone() }
+            lines[found[n]] = "${l.indent}rev:${l.gap}${precommit.dump.scalar(new.rev, l.quote)}$comment${l.end}"
+        }
+    }
+    .Some(std.text.join(lines, ""))
+}
+
+fn save(path: str, news: Vec<Option<Newer>>) needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    let text = std.text.from_utf8_lossy(try { std.sys.Fs.read(path)? } catch { e => fail precommit.fault.io(e) })
+    if rewritten(text, news) is .Some(new) { precommit.migrate.save(path, new)?; return }
+    let plain = precommit.dump.yaml(try { precommit.value.parse(text)? } catch { precommit.value.BadYaml { why } => fail precommit.fault.unexpected("YAMLError", why) })
+    let .Some(new) = rewritten(plain, news) else { fail precommit.fault.unexpected("AssertionError", "could not find rev lines") }
+    precommit.migrate.save(path, new)?
+}
+
+pub fn run(x: precommit.store.Shop, o: Options, guard: precommit.proc.Guard) -> u8 needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let _ = precommit.migrate.run(o.config, true)?
+    let s = x.setup.clone()
+    let repos: Vec<precommit.config.Repo> = []
+    for r in precommit.store.load(s, o.config)?.repos { if r.name != "local" && r.name != "meta" { repos.push(r.clone()) } }
+    let unknown: Vec<str> = []
+    for name in o.repos {
+        let known = false
+        for r in repos { if r.name == name { known = true } }
+        if !known && !unknown.contains(name) { unknown.push(name.clone()) }
+    }
+    if unknown.len() > 0 {
+        unknown.sort()
+        precommit.proc.say("repos (${std.text.join(unknown, ", ")}) were not found in ${o.config}")
+        return 1
+    }
+    let news: Vec<Option<Newer>> = []
+    let todo: Vec<u64> = []
+    for i in 0..repos.len() {
+        news.push(.None)
+        if o.repos.len() == 0 || o.repos.contains(repos[i].name) { todo.push(i) }
+    }
+    let jobs = std.num.max(if o.jobs == 0 { x.jobs } else { o.jobs }, 1)
+    let code: u8 = 0
+    let changed = false
+    let from: u64 = 0
+    while from < todo.len() {
+        // The downloads of a few repositories run side by side; the rest takes no time.
+        let batch = todo.slice(from, std.num.min(from + jobs, todo.len()))
+        from += batch.len()
+        let tmp = precommit.store.temp("tmp")?
+        try {
+            let fetches: Vec<Vec<str>> = []
+            for n in 0..batch.len() {
+                let dir = std.path.join(tmp, "$n")
+                x.init_repo(dir, repos[batch[n]].name, guard)?
+                let _ = s.must(args(dir, ["config", "extensions.partialClone", "true"]), "", guard)?
+                let cmd = args(dir, ["fetch", "origin", "HEAD", "--quiet", "--filter=blob:none", "--tags"])
+                fetches.push(try { precommit.proc.resolve(s, cmd)? } catch { _ => cmd })
+            }
+            let (done, signal) = precommit.proc.run_each(fetches, jobs, s, "", true, guard)
+            if signal != 0 { fail precommit.fault.stopped(signal) }
+            for n in 0..batch.len() {
+                let r = repos[batch[n]].clone()
+                if done[n].code != 0 { fail precommit.proc.broken(fetches[n], done[n]) }
+                try {
+                    let new = newest(s, r, std.path.join(tmp, "$n"), o, guard)?
+                    let what = "already up to date!"
+                    if new.rev != r.rev {
+                        changed = true
+                        what = "updating ${r.rev} -> ${if new.frozen.len() > 0 { "${new.frozen} (frozen)" } else { new.rev }}"
+                        news[batch[n]] = .Some(new)
+                    }
+                    precommit.proc.say("[${r.name}] $what")
+                } catch {
+                    Stays { why } => { precommit.proc.say(why); code = 1 }
+                    precommit.fault.Failure { code: c, kind, text } => fail precommit.fault.Failure { code: c, kind, text }
+                }
+            }
+            precommit.store.sweep(tmp)
+        } catch { e => { precommit.store.sweep(tmp); fail e } }
+    }
+    if changed { save(o.config, news)? }
+    code
+}
+
+test "rev lines" {
+    let news: Vec<Option<Newer>> = [.Some(Newer { rev: "v2", frozen: "" }), .None, .Some(Newer { rev: "abc", frozen: "v3" }), .Some(Newer { rev: "1.0", frozen: "" })]
+    let old = "repos:\n- repo: a\n  rev: 'v1'  # why\n- repo: b\n  rev: v1\n- repo: c\n  rev:   v1 # x\r\n- repo: d\n  rev: aaa  # frozen: v0\n"
+    let new = "repos:\n- repo: a\n  rev: 'v2'  # why\n- repo: b\n  rev: v1\n- repo: c\n  rev:   abc  # frozen: v3\n- repo: d\n  rev: '1.0'\n"
+    assert (rewritten(old, news) ?? "") == new
+    assert rewritten("- {repo: a, rev: v1}\n", [.None]).is_none()
+}

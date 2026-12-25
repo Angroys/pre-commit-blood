@@ -1,0 +1,58 @@
+namespace precommit.value
+
+fn shown(text: str) -> str {
+    try { parse(text)?.repr() } catch { BadYaml { why } => "bad: $why" }
+}
+
+test "scalars follow YAML 1.1" {
+    assert shown("[yes, No, on, OFF, true, y, 'yes', ~, null]") == "[True, False, True, False, True, 'y', 'yes', None, None]"
+    assert shown("[1, 1.0, 1.2.3, 08, 010, 0x1F, v1.0, 1e3, 1.0e+3, -1, '1']") == "[1, 1.0, '1.2.3', '08', 8, 31, 'v1.0', '1e3', 1000.0, -1, '1']"
+    assert parse("12:30")?.type_name() == "int"
+    assert parse("2024-01-02")?.type_name() == "date"
+    assert parse("- .5")?.repr() == "[0.5]"
+    assert parse(".")?.type_name() == "str"
+    assert parse("-")?.type_name() == "list"
+}
+
+test "fractions and dates print as in Python" {
+    assert shown("[1.50, -0.0, .inf, -.INF, .nan, 1_0.5, 1:30.5, 0.0001, 0.00001, 1234567890123456.5, 1.0e+16, 1.5e+300, 100.]") == "[1.5, -0.0, inf, -inf, nan, 10.5, 90.5, 0.0001, 1e-05, 1234567890123456.5, 1e+16, 1.5e+300, 100.0]"
+    assert shown("2020-01-09") == "datetime.date(2020, 1, 9)" && shown("2020-13-01") == "bad: month must be in 1..12"
+    assert shown("2001-12-14 21:59:43.10") == "datetime.datetime(2001, 12, 14, 21, 59, 43, 100000)" && shown("2001-1-2 3:04:05 -msg") == "'2001-1-2 3:04:05 -msg'"
+    assert shown("2001-12-14T21:59:00-05:00") == "datetime.datetime(2001, 12, 14, 21, 59, tzinfo=datetime.timezone(datetime.timedelta(days=-1, seconds=68400)))" && shown("2001-1-2") == "'2001-1-2'"
+    assert shown("a: =").starts_with("bad: ") && shown("a: <<").starts_with("bad: ") && shown("'=': '='") == "{'=': '='}"
+}
+
+test "maps keep order and the last duplicate" {
+    assert shown("{a: 1, b: 2, a: 3}") == "{'a': 3, 'b': 2}"
+}
+
+test "anchors and merge keys" {
+    assert shown("x: &x {a: 1, b: 2}\ny:\n  <<: *x\n  b: 3\n") == "{'x': {'a': 1, 'b': 2}, 'y': {'b': 3, 'a': 1}}"
+}
+
+test "folded and literal blocks" {
+    assert shown("a: |\n  x\n  y\nb: >\n  x\n  y\n") == "{'a': 'x\\ny\\n', 'b': 'x y\\n'}"
+}
+
+test "empty and broken documents" {
+    assert shown("") == "None"
+    assert shown("a: [1").starts_with("bad: ")
+    assert shown("a: *nope").starts_with("bad: ")
+    assert shown("a: 1\n---\nb: 1\n").starts_with("bad: ")
+}
+
+test "Python quoting" {
+    assert repr("it's") == "\"it's\""
+    assert repr("a\\b\n") == "'a\\\\b\\n'"
+}
+
+test "lookup" {
+    let v = parse("a: 1\nb: x\n")?
+    assert v.at("b").is_some() && v.at("c").is_none()
+}
+
+test "flow lists may end in the first column" {
+    assert shown("a: [\n{b: 'x]',\n},\n]\nc: |\n  [\nd: 1") == "{'a': [{'b': 'x]'}], 'c': '[\\n', 'd': 1}"
+    let (wide, pads) = padded("- a: [1,\n]\n")
+    assert wide == "- a: [1,\n   ]\n" && pads == [(9, 3)]
+}

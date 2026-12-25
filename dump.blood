@@ -1,0 +1,245 @@
+/// Writes YAML as PyYAML's `safe_dump(indent=4, sort_keys=False)` does.
+namespace precommit.dump
+
+const WIDTH: u64 = 80
+
+struct Writer { out: str, column: u64, fresh: bool, spaced: bool, indent: u64 }
+
+fn Writer.put(mut w: Writer, text: str, chars: u64) {
+    w.out.push(text)
+    w.column += chars
+    w.fresh = false
+    w.spaced = false
+}
+
+fn Writer.end_line(mut w: Writer) {
+    w.out.push("\n")
+    w.column = 0
+    w.fresh = true
+    w.spaced = true
+}
+
+/// Goes to the indentation, on a new line unless this one only holds `-` so far.
+fn Writer.at_indent(mut w: Writer) {
+    if !w.fresh || w.column > w.indent || (w.column == w.indent && !w.spaced) { w.end_line() }
+    if w.column < w.indent {
+        w.out.push(std.text.repeat(" ", w.indent - w.column))
+        w.column = w.indent
+        w.spaced = true
+    }
+}
+
+fn is_break(c: u32) -> bool { c == '\n' || c == 0x85 || c == 0x2028 || c == 0x2029 }
+fn is_blank(c: u32) -> bool { c == 0 || c == ' ' || c == '\t' || c == '\r' || is_break(c) }
+
+struct Allowed { plain: bool, single: bool, multiline: bool }
+
+fn analyze(t: [u32]) -> Allowed {
+    if t.len() == 0 { return Allowed { plain: true, single: true, multiline: false } }
+    let n = t.len()
+    let plain = true
+    let single = true
+    let breaks = false
+    if n >= 3 && t[0] == t[1] && t[1] == t[2] && (t[0] == '-' || t[0] == '.') { plain = false }
+    let before = true
+    let space = false
+    let after_break = false
+    for i in 0..n {
+        let c = t[i]
+        let next_blank = i + 1 >= n || is_blank(t[i + 1])
+        if i == 0 {
+            if c < 128 && "#,[]{}&*!|>'\"%@`".contains(std.text.from_scalar(c)) { plain = false }
+            if (c == '?' || c == ':' || c == '-') && next_blank { plain = false }
+        } else {
+            if c == ':' && next_blank { plain = false }
+            if c == '#' && before { plain = false }
+        }
+        if is_break(c) { breaks = true; plain = false }
+        if c != '\n' && (c < 0x20 || c > 0x7E) { plain = false; single = false }
+        if c == ' ' {
+            if i == 0 || i + 1 == n { plain = false }
+            if after_break { plain = false; single = false }
+            space = true
+            after_break = false
+        } else if is_break(c) {
+            if space { plain = false; single = false }
+            space = false
+            after_break = true
+        } else {
+            space = false
+            after_break = false
+        }
+        before = is_blank(c)
+    }
+    Allowed { plain, single, multiline: breaks }
+}
+
+fn text_of(t: [u32]) -> str {
+    let out = ""
+    for c in t { out.push(std.text.from_scalar(c)) }
+    out
+}
+
+/// The body of a plain or a single-quoted scalar.
+fn Writer.words(mut w: Writer, t: [u32], quoted: bool, split: bool) {
+    let n = t.len()
+    let start: u64 = 0
+    let end: u64 = 0
+    let spaces = false
+    let breaks = false
+    while end <= n {
+        let c: u32 = if end < n { t[end] } else { 0 }
+        let last = end == n
+        if spaces {
+            if last || c != ' ' {
+                if start + 1 == end && w.column > WIDTH && split && (!quoted || (start != 0 && !last)) { w.at_indent(); w.fresh = false; w.spaced = false }
+                else { w.put(text_of(t[start..end]), end - start) }
+                start = end
+            }
+        } else if breaks {
+            if last || !is_break(c) {
+                if t[start] == '\n' { w.end_line() }
+                for _ in start..end { w.end_line() }
+                w.at_indent()
+                w.fresh = false
+                w.spaced = false
+                start = end
+            }
+        } else if last || c == ' ' || is_break(c) || (quoted && c == '\'') {
+            if start < end { w.put(text_of(t[start..end]), end - start) }
+            start = end
+        }
+        if quoted && !last && c == '\'' { w.put("''", 2); start = end + 1 }
+        if !last { spaces = c == ' '; breaks = is_break(c) }
+        end += 1
+    }
+}
+
+pub fn hex(c: u32, digits: u32) -> str {
+    let table = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..digits {
+        let d = ((c >> ((digits - 1 - i) * 4)) & 15).to_u64()
+        out.push(table[d..d + 1])
+    }
+    out
+}
+
+fn escape(c: u32) -> str {
+    match c {
+        0 => "\\0", 7 => "\\a", 8 => "\\b", 9 => "\\t", 10 => "\\n", 11 => "\\v", 12 => "\\f", 13 => "\\r", 0x1B => "\\e"
+        '"' => "\\\"", '\\' => "\\\\", 0x85 => "\\N", 0xA0 => "\\_", 0x2028 => "\\L", 0x2029 => "\\P"
+        _ => if c <= 0xFF { "\\x${hex(c, 2)}" } else if c <= 0xFFFF { "\\u${hex(c, 4)}" } else { "\\U${hex(c, 8)}" }
+    }
+}
+
+fn Writer.double(mut w: Writer, t: [u32], split: bool) {
+    let n = t.len()
+    let start: u64 = 0
+    let end: u64 = 0
+    while end <= n {
+        let c: u32 = if end < n { t[end] } else { 0 }
+        let last = end == n
+        if last || c == '"' || c == '\\' || c < 0x20 || c > 0x7E {
+            if start < end { w.put(text_of(t[start..end]), end - start); start = end }
+            if !last {
+                let e = escape(c)
+                w.put(e, e.len())
+                start = end + 1
+            }
+        }
+        if end > 0 && end + 1 < n && (c == ' ' || start >= end) && w.column + (if end > start { end - start } else { 0 }) > WIDTH && split {
+            let part = if start < end { text_of(t[start..end]) } else { "" }
+            if start < end { start = end }
+            w.put("$part\\", precommit.words.scalars(part).len() + 1)
+            w.at_indent()
+            w.fresh = false
+            w.spaced = false
+            if t[start] == ' ' { w.put("\\", 1) }
+        }
+        end += 1
+    }
+}
+
+/// `style` is a quote to prefer, or empty.
+fn Writer.scalar(mut w: Writer, text: str, is_text: bool, style: str, key: bool) {
+    let t: Vec<u32> = precommit.words.scalars(text)
+    let a = analyze(t)
+    let plain = !is_text || (precommit.value.reads_as_text(text) && a.plain)
+    if !w.spaced { w.put(" ", 1) }
+    let outer = w.indent
+    if style == "" && plain && !(key && (t.len() == 0 || a.multiline)) { w.words(t, false, !key) }
+    else if style != "\"" && a.single && !(key && a.multiline) {
+        w.put("'", 1)
+        w.words(t, true, !key)
+        w.put("'", 1)
+    } else {
+        w.put("\"", 1)
+        w.double(t, !key)
+        w.put("\"", 1)
+    }
+    w.indent = outer
+}
+
+fn Writer.node(mut w: Writer, v: precommit.value.Value, indent: Option<u64>, in_map: bool, style: str) {
+    let deeper = if indent is .Some(i) { i + 4 } else { 0 }
+    match v {
+        .Map(pairs) => {
+            if pairs.len() == 0 { w.scalar("{}", false, "", false); return }
+            for p in pairs {
+                w.indent = deeper
+                w.at_indent()
+                w.leaf(p.key, style, true)
+                w.put(":", 1)
+                w.node(p.val, .Some(deeper), true, style)
+            }
+        }
+        .List(items) => {
+            if items.len() == 0 { w.scalar("[]", false, "", false); return }
+            let at = if in_map { indent ?? 0 } else { deeper }
+            for x in items {
+                w.indent = at
+                w.at_indent()
+                w.out.push("-")
+                w.column += 1
+                w.spaced = false
+                w.node(x, .Some(at), false, style)
+            }
+        }
+        _ => { w.indent = if indent is .Some(i) { i + 4 } else { 4 }; w.leaf(v, style, false) }
+    }
+}
+
+fn Writer.leaf(mut w: Writer, v: precommit.value.Value, style: str, key: bool) {
+    match v {
+        .Str(s) => w.scalar(s, true, style, key)
+        .Null => w.scalar("null", false, "", key)
+        .Bool(b) => w.scalar(if b { "true" } else { "false" }, false, "", key)
+        _ => w.scalar(v.plain_number(), false, "", key)
+    }
+}
+
+pub fn yaml(v: precommit.value.Value) -> str {
+    let w = Writer { out: "", column: 0, fresh: true, spaced: true, indent: 0 }
+    w.node(v, .None, false, "")
+    w.out.push("\n")
+    w.out.clone()
+}
+
+/// One value on a line, quoted with `style` when it is a quote.
+pub fn scalar(text: str, style: str) -> str {
+    let w = Writer { out: "", column: 5, fresh: true, spaced: true, indent: 4 }
+    w.scalar(text, true, style, false)
+    w.out.trim()
+}
+
+test "lists and maps" {
+    let text = "repos:\n-   repo: a\n    rev: '1.0'\n    hooks:\n    -   id: x\n        args: [--a, 'yes']\n        types: []\n    - b\nx: null\n"
+    let v = precommit.value.parse(text)?
+    assert yaml(v) == "repos:\n-   repo: a\n    rev: '1.0'\n    hooks:\n    -   id: x\n        args:\n        - --a\n        - 'yes'\n        types: []\n    - b\nx: null\n"
+}
+
+test "scalars" {
+    assert scalar("v1", "") == "v1" && scalar("1.0", "") == "'1.0'" && scalar("v1", "\"") == "\"v1\"" && scalar("v1", "'") == "'v1'"
+    assert scalar("a: b", "") == "'a: b'" && scalar("it's: x", "") == "'it''s: x'" && scalar("é", "") == "\"\\xE9\"" && scalar("", "") == "''"
+}

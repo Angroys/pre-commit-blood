@@ -1,0 +1,61 @@
+namespace precommit.config
+
+/// Loads a config text: its problem, or nothing.
+fn problem(text: str) -> str {
+    try { let _ = parse(text, Walk { path: ["File c.yaml"], warnings: [] })?; "" } catch { Invalid { text, .. } => text }
+}
+
+fn good(text: str) -> Config fails { Invalid } { parse(text, Walk { path: [], warnings: [] })? }
+
+const LOCAL: str = """
+repos:
+- repo: local
+  hooks:
+  - id: a
+    name: A
+    entry: echo hi
+    language: system
+"""
+
+test "defaults" {
+    let c = good(LOCAL)?
+    let h = hook(c.repos[0].hooks[0], "local")
+    assert c.repos[0].hooks.len() == 1 && h.language == "unsupported" && h.src == "local"
+    assert h.types == ["file"] && h.pass_filenames && !h.always_run && h.exclude == "^$$"
+    assert h.stages.len() == 0 && c.stages.len() == 11 && c.install_types == ["pre-commit"] && c.warnings.len() == 0
+}
+
+test "stage names, old and new" {
+    let c = good("default_stages: [commit, push]\n$LOCAL\n  - {id: b, name: B, entry: x, language: script, stages: [manual]}\n")?
+    assert c.stages == ["pre-commit", "pre-push"]
+    assert hook(c.repos[0].hooks[1], "local").stages == ["manual"]
+    assert c.warnings.len() == 1 && c.warnings[0].contains("(commit, push)")
+    assert (stage("push") ?? "") == "pre-push" && stage("nope").is_none()
+}
+
+// Every expected text below is what pre-commit 4.7.0 prints for the same file.
+test "problems name the key" {
+    assert problem("repos: [{repo: local, hooks: [{id: a}]}]") == "\n==> File c.yaml\n==> At Config()\n==> At key: repos\n==> At Repository(repo='local')\n==> At key: hooks\n==> At Hook(id='a')\n=====> Missing required key: name"
+    assert problem("[]") == "\n==> File c.yaml\n=====> Expected a Config map but got a list"
+    assert problem("a: 1") == "\n==> File c.yaml\n==> At Config()\n=====> Missing required key: repos"
+    assert problem("repos: 1") == "\n==> File c.yaml\n==> At Config()\n==> At key: repos\n=====> Expected array but got 'int'"
+    assert problem("$LOCAL\n    types: [file, pythn]\n").ends_with("==> At Hook(id='a')\n==> At key: types\n==> At index 1\n=====> Type tag 'pythn' is not recognized.  Try upgrading identify and pre-commit?")
+    assert problem("$LOCAL\n    always_run: 1\n").ends_with("==> At key: always_run\n=====> Expected bool got int")
+    assert problem("$LOCAL\n    stages: [x]\n").contains("==> At key: stages\n==> At index 0\n=====> Expected one of commit-msg, manual, post-checkout")
+    assert problem("repos: [{repo: 'https://x.test/y', hooks: []}]").ends_with("=====> Missing required key: rev")
+    assert problem("repos: [{repo: local, rev: v1, hooks: []}]").ends_with("=====> Expected rev to be absent when repo is any of ('local', 'meta'), found rev: 'v1'")
+    assert problem("$LOCAL\n    files: '('\n").contains("==> At key: files\n=====> '(' is not a valid python regex")
+}
+
+test "minimum version" {
+    assert problem("minimum_pre_commit_version: 4.7.0\n$LOCAL") == ""
+    assert problem("minimum_pre_commit_version: '3.2'\n$LOCAL") == ""
+    assert problem("minimum_pre_commit_version: 4.8.0\n$LOCAL").contains("pre-commit version 4.8.0 is required")
+    assert problem("minimum_pre_commit_version: 4.7.0.1\n$LOCAL").contains("is required")
+}
+
+test "warnings" {
+    let c = good("nonsense: 1\n$LOCAL\n    files: a/*\n    odd: 1\n")?
+    assert c.warnings == ["The 'files' field in hook 'a' is a regex, not a glob -- matching '/*' probably isn't what you want here", "Unexpected key(s) present at root: nonsense"]
+    assert hook(c.repos[0].hooks[0], "local").extra_keys == ["odd"]
+}

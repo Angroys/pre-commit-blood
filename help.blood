@@ -1,0 +1,410 @@
+/// What `--help` prints and the usage lines in errors, at 80 columns.
+namespace precommit.help
+
+/// Each command with its usage and the rest of its help; the program itself is the empty name.
+pub fn texts(command: str) -> (str, str) {
+    match command {
+        "" => (r#"usage: pre-commit-blood [-h] [-V]
+                        {autoupdate,clean,gc,hazmat,init-templatedir,install,install-hooks,migrate-config,run,sample-config,try-repo,uninstall,validate-config,validate-manifest,restore,help,hook-impl} ...
+"#, r#"
+positional arguments:
+  {autoupdate,clean,gc,hazmat,init-templatedir,install,install-hooks,migrate-config,run,sample-config,try-repo,uninstall,validate-config,validate-manifest,restore,help,hook-impl}
+    autoupdate          Auto-update pre-commit config to the latest repos'
+                        versions.
+    clean               Clean out pre-commit files.
+    gc                  Clean unused cached repos.
+    hazmat              Composable tools for rare use in hook `entry`.
+    init-templatedir    Install hook script in a directory intended for use
+                        with `git config init.templateDir`.
+    install             Install the pre-commit script.
+    install-hooks       Install hook environments for all environments in the
+                        config file. You may find `pre-commit install
+                        --install-hooks` more useful.
+    migrate-config      Migrate list configuration to new map configuration.
+    run                 Run hooks.
+    sample-config       Produce a sample .pre-commit-config.yaml file
+    try-repo            Try the hooks in a repository, useful for developing
+                        new hooks.
+    uninstall           Uninstall the pre-commit script.
+    validate-config     Validate .pre-commit-config.yaml files
+    validate-manifest   Validate .pre-commit-hooks.yaml files
+    restore             Put back unstaged changes that a killed run left
+                        hidden.
+    help                Show help for a specific command.
+
+options:
+  -h, --help            show this help message and exit
+  -V, --version         show program's version number and exit
+"#)
+        "autoupdate" => (r#"usage: pre-commit-blood autoupdate [-h] [--color {auto,always,never}]
+                                   [-c CONFIG] [--bleeding-edge] [--freeze]
+                                   [--repo REPO] [-j JOBS]
+"#, r#"
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+  -c, --config CONFIG   Path to alternate config file
+  --bleeding-edge       Update to the bleeding edge of `HEAD` instead of the
+                        latest tagged version (the default behavior).
+  --freeze              Store "frozen" hashes in `rev` instead of tag names
+  --repo REPO           Only update this repository -- may be specified
+                        multiple times.
+  -j, --jobs JOBS       Number of threads to use. (default 1).
+"#)
+        "clean" => (r#"usage: pre-commit-blood clean [-h] [--color {auto,always,never}]
+"#, r#"
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+"#)
+        "gc" => (r#"usage: pre-commit-blood gc [-h] [--color {auto,always,never}]
+"#, r#"
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+"#)
+        "hazmat" => (r#"usage: pre-commit-blood hazmat [-h] [--color {auto,always,never}]
+                               {cd,ignore-exit-code,n1} ...
+"#, r#"
+positional arguments:
+  {cd,ignore-exit-code,n1}
+    cd                  cd to a subdir and run the command
+    ignore-exit-code    run the command but ignore the exit code
+    n1                  run the command once per filename
+
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+"#)
+        "hazmat cd" => (r#"usage: pre-commit-blood hazmat cd [-h] subdir ...
+"#, r#"
+positional arguments:
+  subdir
+  cmd
+
+options:
+  -h, --help  show this help message and exit
+"#)
+        "hazmat ignore-exit-code" => (r#"usage: pre-commit-blood hazmat ignore-exit-code [-h] ...
+"#, r#"
+positional arguments:
+  cmd
+
+options:
+  -h, --help  show this help message and exit
+"#)
+        "hazmat n1" => (r#"usage: pre-commit-blood hazmat n1 [-h] ...
+"#, r#"
+positional arguments:
+  cmd
+
+options:
+  -h, --help  show this help message and exit
+"#)
+        "init-templatedir" => (r#"usage: pre-commit-blood init-templatedir [-h] [--color {auto,always,never}]
+                                         [-c CONFIG]
+                                         [--no-allow-missing-config]
+                                         [-t {commit-msg,post-checkout,post-commit,post-merge,post-rewrite,pre-commit,pre-merge-commit,pre-push,pre-rebase,prepare-commit-msg}]
+                                         directory
+"#, r#"
+positional arguments:
+  directory             The directory in which to write the hook script.
+
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+  -c, --config CONFIG   Path to alternate config file
+  --no-allow-missing-config
+                        Assume cloned repos should have a `pre-commit` config.
+  -t, --hook-type {commit-msg,post-checkout,post-commit,post-merge,post-rewrite,pre-commit,pre-merge-commit,pre-push,pre-rebase,prepare-commit-msg}
+"#)
+        "install" => (r#"usage: pre-commit-blood install [-h] [--color {auto,always,never}] [-c CONFIG]
+                                [-f] [--install-hooks]
+                                [-t {commit-msg,post-checkout,post-commit,post-merge,post-rewrite,pre-commit,pre-merge-commit,pre-push,pre-rebase,prepare-commit-msg}]
+                                [--allow-missing-config]
+"#, r#"
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+  -c, --config CONFIG   Path to alternate config file
+  -f, --overwrite       Overwrite existing hooks / remove migration mode.
+  --install-hooks       Whether to install hook environments for all
+                        environments in the config file.
+  -t, --hook-type {commit-msg,post-checkout,post-commit,post-merge,post-rewrite,pre-commit,pre-merge-commit,pre-push,pre-rebase,prepare-commit-msg}
+  --allow-missing-config
+                        Whether to allow a missing `pre-commit` configuration
+                        file or exit with a failure code.
+"#)
+        "install-hooks" => (r#"usage: pre-commit-blood install-hooks [-h] [--color {auto,always,never}]
+                                      [-c CONFIG]
+"#, r#"
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+  -c, --config CONFIG   Path to alternate config file
+"#)
+        "migrate-config" => (r#"usage: pre-commit-blood migrate-config [-h] [--color {auto,always,never}]
+                                       [-c CONFIG]
+"#, r#"
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+  -c, --config CONFIG   Path to alternate config file
+"#)
+        "run" => (r#"usage: pre-commit-blood run [-h] [--color {auto,always,never}] [-c CONFIG]
+                            [--verbose] [--all-files | --files [FILES ...]]
+                            [--show-diff-on-failure] [--fail-fast]
+                            [--hook-stage {commit-msg,post-checkout,post-commit,post-merge,post-rewrite,pre-commit,pre-merge-commit,pre-push,pre-rebase,prepare-commit-msg,manual}]
+                            [--remote-branch REMOTE_BRANCH]
+                            [--local-branch LOCAL_BRANCH]
+                            [--from-ref FROM_REF] [--to-ref TO_REF]
+                            [--pre-rebase-upstream PRE_REBASE_UPSTREAM]
+                            [--pre-rebase-branch PRE_REBASE_BRANCH]
+                            [--commit-msg-filename COMMIT_MSG_FILENAME]
+                            [--prepare-commit-message-source PREPARE_COMMIT_MESSAGE_SOURCE]
+                            [--commit-object-name COMMIT_OBJECT_NAME]
+                            [--remote-name REMOTE_NAME]
+                            [--remote-url REMOTE_URL]
+                            [--checkout-type CHECKOUT_TYPE]
+                            [--is-squash-merge IS_SQUASH_MERGE]
+                            [--rewrite-command REWRITE_COMMAND]
+                            [hook]
+"#, r#"
+positional arguments:
+  hook                  A single hook-id to run
+
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+  -c, --config CONFIG   Path to alternate config file
+  --verbose, -v
+  --all-files, -a       Run on all the files in the repo.
+  --files [FILES ...]   Specific filenames to run hooks on.
+  --show-diff-on-failure
+                        When hooks fail, run `git diff` directly afterward.
+  --fail-fast           Stop after the first failing hook.
+  --hook-stage {commit-msg,post-checkout,post-commit,post-merge,post-rewrite,pre-commit,pre-merge-commit,pre-push,pre-rebase,prepare-commit-msg,manual}
+                        The stage during which the hook is fired. One of
+                        commit-msg, post-checkout, post-commit, post-merge,
+                        post-rewrite, pre-commit, pre-merge-commit, pre-push,
+                        pre-rebase, prepare-commit-msg, manual
+  --remote-branch REMOTE_BRANCH
+                        Remote branch ref used by `git push`.
+  --local-branch LOCAL_BRANCH
+                        Local branch ref used by `git push`.
+  --from-ref, --source, -s FROM_REF
+                        (for usage with `--to-ref`) -- this option represents
+                        the original ref in a `from_ref...to_ref` diff
+                        expression. For `pre-push` hooks, this represents the
+                        branch you are pushing to. For `post-checkout` hooks,
+                        this represents the branch that was previously checked
+                        out.
+  --to-ref, --origin, -o TO_REF
+                        (for usage with `--from-ref`) -- this option
+                        represents the destination ref in a
+                        `from_ref...to_ref` diff expression. For `pre-push`
+                        hooks, this represents the branch being pushed. For
+                        `post-checkout` hooks, this represents the branch that
+                        is now checked out.
+  --pre-rebase-upstream PRE_REBASE_UPSTREAM
+                        The upstream from which the series was forked.
+  --pre-rebase-branch PRE_REBASE_BRANCH
+                        The branch being rebased, and is not set when rebasing
+                        the current branch.
+  --commit-msg-filename COMMIT_MSG_FILENAME
+                        Filename to check when running during `commit-msg`
+  --prepare-commit-message-source PREPARE_COMMIT_MESSAGE_SOURCE
+                        Source of the commit message (typically the second
+                        argument to .git/hooks/prepare-commit-msg)
+  --commit-object-name COMMIT_OBJECT_NAME
+                        Commit object name (typically the third argument to
+                        .git/hooks/prepare-commit-msg)
+  --remote-name REMOTE_NAME
+                        Remote name used by `git push`.
+  --remote-url REMOTE_URL
+                        Remote url used by `git push`.
+  --checkout-type CHECKOUT_TYPE
+                        Indicates whether the checkout was a branch checkout
+                        (changing branches, flag=1) or a file checkout
+                        (retrieving a file from the index, flag=0).
+  --is-squash-merge IS_SQUASH_MERGE
+                        During a post-merge hook, indicates whether the merge
+                        was a squash merge
+  --rewrite-command REWRITE_COMMAND
+                        During a post-rewrite hook, specifies the command that
+                        invoked the rewrite
+"#)
+        "sample-config" => (r#"usage: pre-commit-blood sample-config [-h] [--color {auto,always,never}]
+"#, r#"
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+"#)
+        "try-repo" => (r#"usage: pre-commit-blood try-repo [-h] [--color {auto,always,never}]
+                                 [-c CONFIG] [--ref REF] [--verbose]
+                                 [--all-files | --files [FILES ...]]
+                                 [--show-diff-on-failure] [--fail-fast]
+                                 [--hook-stage {commit-msg,post-checkout,post-commit,post-merge,post-rewrite,pre-commit,pre-merge-commit,pre-push,pre-rebase,prepare-commit-msg,manual}]
+                                 [--remote-branch REMOTE_BRANCH]
+                                 [--local-branch LOCAL_BRANCH]
+                                 [--from-ref FROM_REF] [--to-ref TO_REF]
+                                 [--pre-rebase-upstream PRE_REBASE_UPSTREAM]
+                                 [--pre-rebase-branch PRE_REBASE_BRANCH]
+                                 [--commit-msg-filename COMMIT_MSG_FILENAME]
+                                 [--prepare-commit-message-source PREPARE_COMMIT_MESSAGE_SOURCE]
+                                 [--commit-object-name COMMIT_OBJECT_NAME]
+                                 [--remote-name REMOTE_NAME]
+                                 [--remote-url REMOTE_URL]
+                                 [--checkout-type CHECKOUT_TYPE]
+                                 [--is-squash-merge IS_SQUASH_MERGE]
+                                 [--rewrite-command REWRITE_COMMAND]
+                                 repo [hook]
+"#, r#"
+positional arguments:
+  repo                  Repository to source hooks from.
+  hook                  A single hook-id to run
+
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+  -c, --config CONFIG   Path to alternate config file
+  --ref, --rev REF      Manually select a rev to run against, otherwise the
+                        `HEAD` revision will be used.
+  --verbose, -v
+  --all-files, -a       Run on all the files in the repo.
+  --files [FILES ...]   Specific filenames to run hooks on.
+  --show-diff-on-failure
+                        When hooks fail, run `git diff` directly afterward.
+  --fail-fast           Stop after the first failing hook.
+  --hook-stage {commit-msg,post-checkout,post-commit,post-merge,post-rewrite,pre-commit,pre-merge-commit,pre-push,pre-rebase,prepare-commit-msg,manual}
+                        The stage during which the hook is fired. One of
+                        commit-msg, post-checkout, post-commit, post-merge,
+                        post-rewrite, pre-commit, pre-merge-commit, pre-push,
+                        pre-rebase, prepare-commit-msg, manual
+  --remote-branch REMOTE_BRANCH
+                        Remote branch ref used by `git push`.
+  --local-branch LOCAL_BRANCH
+                        Local branch ref used by `git push`.
+  --from-ref, --source, -s FROM_REF
+                        (for usage with `--to-ref`) -- this option represents
+                        the original ref in a `from_ref...to_ref` diff
+                        expression. For `pre-push` hooks, this represents the
+                        branch you are pushing to. For `post-checkout` hooks,
+                        this represents the branch that was previously checked
+                        out.
+  --to-ref, --origin, -o TO_REF
+                        (for usage with `--from-ref`) -- this option
+                        represents the destination ref in a
+                        `from_ref...to_ref` diff expression. For `pre-push`
+                        hooks, this represents the branch being pushed. For
+                        `post-checkout` hooks, this represents the branch that
+                        is now checked out.
+  --pre-rebase-upstream PRE_REBASE_UPSTREAM
+                        The upstream from which the series was forked.
+  --pre-rebase-branch PRE_REBASE_BRANCH
+                        The branch being rebased, and is not set when rebasing
+                        the current branch.
+  --commit-msg-filename COMMIT_MSG_FILENAME
+                        Filename to check when running during `commit-msg`
+  --prepare-commit-message-source PREPARE_COMMIT_MESSAGE_SOURCE
+                        Source of the commit message (typically the second
+                        argument to .git/hooks/prepare-commit-msg)
+  --commit-object-name COMMIT_OBJECT_NAME
+                        Commit object name (typically the third argument to
+                        .git/hooks/prepare-commit-msg)
+  --remote-name REMOTE_NAME
+                        Remote name used by `git push`.
+  --remote-url REMOTE_URL
+                        Remote url used by `git push`.
+  --checkout-type CHECKOUT_TYPE
+                        Indicates whether the checkout was a branch checkout
+                        (changing branches, flag=1) or a file checkout
+                        (retrieving a file from the index, flag=0).
+  --is-squash-merge IS_SQUASH_MERGE
+                        During a post-merge hook, indicates whether the merge
+                        was a squash merge
+  --rewrite-command REWRITE_COMMAND
+                        During a post-rewrite hook, specifies the command that
+                        invoked the rewrite
+"#)
+        "uninstall" => (r#"usage: pre-commit-blood uninstall [-h] [--color {auto,always,never}]
+                                  [-c CONFIG]
+                                  [-t {commit-msg,post-checkout,post-commit,post-merge,post-rewrite,pre-commit,pre-merge-commit,pre-push,pre-rebase,prepare-commit-msg}]
+"#, r#"
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+  -c, --config CONFIG   Path to alternate config file
+  -t, --hook-type {commit-msg,post-checkout,post-commit,post-merge,post-rewrite,pre-commit,pre-merge-commit,pre-push,pre-rebase,prepare-commit-msg}
+"#)
+        "validate-config" => (r#"usage: pre-commit-blood validate-config [-h] [--color {auto,always,never}]
+                                        [filenames ...]
+"#, r#"
+positional arguments:
+  filenames
+
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+"#)
+        "validate-manifest" => (r#"usage: pre-commit-blood validate-manifest [-h] [--color {auto,always,never}]
+                                          [filenames ...]
+"#, r#"
+positional arguments:
+  filenames
+
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+"#)
+        "restore" => (r#"usage: pre-commit-blood restore [-h] [--color {auto,always,never}] [-c CONFIG]
+"#, r#"
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+  -c, --config CONFIG   Path to alternate config file
+"#)
+        "help" => (r#"usage: pre-commit-blood help [-h] [help_cmd]
+"#, r#"
+positional arguments:
+  help_cmd    Command to show help for.
+
+options:
+  -h, --help  show this help message and exit
+"#)
+        "hook-impl" => (r#"usage: pre-commit-blood hook-impl [-h] [--color {auto,always,never}]
+                                  [-c CONFIG] --hook-type HOOK_TYPE
+                                  [--hook-dir HOOK_DIR]
+                                  [--skip-on-missing-config]
+                                  ...
+"#, r#"
+positional arguments:
+  rest
+
+options:
+  -h, --help            show this help message and exit
+  --color {auto,always,never}
+                        Whether to use color in output. Defaults to `auto`.
+  -c, --config CONFIG   Path to alternate config file
+  --hook-type HOOK_TYPE
+  --hook-dir HOOK_DIR
+  --skip-on-missing-config
+"#)
+        _ => ("", "")
+    }
+}

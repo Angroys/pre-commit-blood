@@ -1,0 +1,91 @@
+/// `language: pygrep`: a grep for Python patterns that fails when it finds something.
+namespace precommit.pygrep
+
+pub fn run(args: Vec<str>, pattern: str, files: Vec<str>, mut out: std.bytes.Bytes) -> i64 needs { std.sys.Fs } {
+    let ignore_case = false
+    let multiline = false
+    let negate = false
+    for a in args {
+        match a {
+            "-i" | "--ignore-case" => ignore_case = true
+            "--multiline" => multiline = true
+            "--negate" => negate = true
+            _ => { out.push_str("pygrep: unrecognized argument: $a\n"); return 2 }
+        }
+    }
+    try {
+        let r = precommit.filter.compile_bytes(pattern, ignore_case, multiline)?
+        let code: i64 = 0
+        for f in files {
+            let text = std.sys.Fs.read(f)?
+            let found = if multiline { whole(r, f, text, negate, mut out)? } else { lines(r, f, text, negate, mut out)? }
+            if negate && !found { out.push_str("$f\n") }
+            if found != negate { code = 1 }
+        }
+        code
+    } catch {
+        precommit.filter.BadRegex { why } => { out.push_str("pygrep: $why\n"); 1 }
+        std.sys.IoError { path, kind } => { out.push_str("pygrep: $path: ${kind.message()}\n"); 1 }
+    }
+}
+
+/// Whether a line matches; prints those that do, unless `quiet`.
+fn lines(r: precommit.filter.Regex, name: str, text: [u8], quiet: bool, mut out: std.bytes.Bytes) -> bool fails { precommit.filter.BadRegex } {
+    let w = precommit.pyre.Work.new()
+    let from: u64 = 0
+    let no: u64 = 1
+    let found = false
+    while from < text.len() {
+        let to = from
+        while to < text.len() && text[to] != '\n' { to += 1 }
+        let end = if to < text.len() { to + 1 } else { to }
+        if r.find(text[from..end], mut w)?.is_some() {
+            found = true
+            if quiet { return true }
+            while to > from && text[to - 1] == '\r' { to -= 1 }
+            out.push_str("$name:$no:")
+            out.push_bytes(text[from..to])
+            out.push_byte('\n')
+        }
+        from = end
+        no += 1
+    }
+    found
+}
+
+/// Looks for one match in the whole file and prints the lines it spans.
+fn whole(r: precommit.filter.Regex, name: str, text: [u8], quiet: bool, mut out: std.bytes.Bytes) -> bool fails { precommit.filter.BadRegex } {
+    let w = precommit.pyre.Work.new()
+    let .Some((lo, hi)) = r.find(text, mut w)? else { return false }
+    if quiet { return true }
+    let from: u64 = 0
+    let no: u64 = 1
+    for i in 0..lo { if text[i] == '\n' { no += 1; from = i + 1 } }
+    let to = from
+    while to < text.len() && text[to] != '\n' { to += 1 }
+    out.push_str("$name:$no:")
+    out.push_bytes(text[from..to])
+    // The first line is whole, the others are as much as matched.
+    let rest = lo
+    while rest < hi && text[rest] != '\n' { rest += 1 }
+    if rest < hi { out.push_bytes(text[rest..hi]) }
+    out.push_byte('\n')
+    true
+}
+
+fn grep(pattern: str, text: [u8], args: Vec<str>) -> str fails { precommit.filter.BadRegex, std.Malformed } {
+    let r = precommit.filter.compile_bytes(pattern, args.contains("-i"), args.contains("--multiline"))?
+    let out = std.bytes.Bytes.new()
+    let _ = if args.contains("--multiline") { whole(r, "f", text, false, mut out)? } else { lines(r, "f", text, false, mut out)? }
+    out.to_str()?
+}
+
+test "greps by line" {
+    assert grep("b$$", b"ab\r\nab\nxb", [])? == "f:2:ab\nf:3:xb\n"
+    assert grep("AB", b"ab\n", ["-i"])? == "f:1:ab\n"
+    assert grep("zz", b"ab\n", [])? == ""
+}
+
+test "greps whole files" {
+    assert grep("b.*c", b"a\nxb\nyc z\n", ["--multiline"])? == "f:2:xb\nyc\n"
+}

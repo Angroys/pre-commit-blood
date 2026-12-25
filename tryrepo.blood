@@ -1,0 +1,69 @@
+/// `try-repo`: runs the hooks of a repository without adding it to the configuration.
+namespace precommit.tryrepo
+
+fn head(s: precommit.proc.Setup, repo: str, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let text = s.must(["git", "ls-remote", "--exit-code", repo.clone(), "HEAD"], "", guard)?.text()
+    text[0..(text.find("\t") ?? text.len())].trim()
+}
+
+fn git_path(s: precommit.proc.Setup, name: str, repo: str, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let p = s.must(["git", "rev-parse", "--git-path", name.clone()], repo, guard)?.text().trim()
+    if p.starts_with("/") { p } else { std.path.join(repo, p) }
+}
+
+/// The repository and the commit to use. Changes that are not committed yet come along in a copy.
+fn source(s: precommit.proc.Setup, tmp: str, repo: str, rev: str, guard: precommit.proc.Guard) -> (str, str) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    if rev.len() > 0 { return (repo.clone(), rev.clone()) }
+    let at = head(s, repo, guard)?
+    if !precommit.store.exists(repo) || s.long(["git", "diff", "--quiet", "--no-ext-diff", "HEAD"], repo, guard)?.1.code != 1 { return (repo.clone(), at) }
+    s.warn("Creating temporary repo with uncommitted changes...")
+    let shadow = std.path.join(tmp, "shadow-repo")
+    let _ = s.must(["git", "clone", repo.clone(), shadow.clone()], "", guard)?
+    let _ = s.must(["git", "checkout", at, "-b", "_pc_tmp"], shadow, guard)?
+    let e = s.clone()
+    e.set("GIT_INDEX_FILE", git_path(s, "index", shadow, guard)?)
+    e.set("GIT_OBJECT_DIRECTORY", git_path(s, "objects", shadow, guard)?)
+    let staged = precommit.proc.names(s.must(["git", "diff", "--staged", "--name-only", "--no-ext-diff", "-z", "--diff-filter=ACMRTUXB"], repo, guard)?.out)
+    if staged.len() > 0 {
+        for cmd in precommit.proc.partition(["git", "add", "--"], staged, 1, precommit.proc.room(e.env)) ?? [] { let _ = e.long(cmd, repo, guard)? }
+    }
+    let _ = e.must(["git", "add", "-u"], repo, guard)?
+    let c = precommit.store.without_git(s)
+    for who in ["AUTHOR", "COMMITTER"] {
+        c.set("GIT_${who}_NAME", "pre-commit")
+        c.set("GIT_${who}_EMAIL", "asottile+pre-commit@umich.edu")
+    }
+    let _ = c.must(["git", "commit", "--no-edit", "--no-gpg-sign", "-n", "-minit"], shadow, guard)?
+    let new = head(s, shadow, guard)?
+    (shadow, new)
+}
+
+pub fn run(x: precommit.store.Shop, repo: str, rev: str, o: precommit.run.Options, git_dir: str, guard: precommit.proc.Guard) -> u8 needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let tmp = precommit.store.temp("tmp")?
+    try {
+        let code = inside(x, tmp, repo, rev, o, git_dir, guard)?
+        precommit.store.sweep(tmp)
+        code
+    } catch { e => { precommit.store.sweep(tmp); fail e } }
+}
+
+fn inside(x: precommit.store.Shop, tmp: str, repo: str, rev: str, o: precommit.run.Options, git_dir: str, guard: precommit.proc.Guard) -> u8 needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let (from, at) = source(x.setup, tmp, repo, rev, guard)?
+    let y = x.at(tmp)
+    y.open(guard)?
+    let ids: Vec<str> = []
+    if o.hook.len() > 0 { ids.push(o.hook.clone()) } else {
+        for m in precommit.store.manifest(y.clone_repo(from, at, [], guard)?)? { ids.push(m.word("id")) }
+        ids.sort()
+    }
+    let hooks: Vec<precommit.value.Value> = [.Map([precommit.value.pair("id", precommit.value.text(i))]) for i in ids]
+    let one: precommit.value.Value = .Map([precommit.value.pair("repo", precommit.value.text(from)), precommit.value.pair("rev", precommit.value.text(at)), precommit.value.pair("hooks", .List(hooks))])
+    let text = precommit.dump.yaml(.Map([precommit.value.pair("repos", .List([one]))]))
+    let p = o.clone()
+    p.config = std.path.join(tmp, precommit.config.FILE)
+    precommit.store.write(p.config, text)?
+    let bar = std.text.repeat("=", 79)
+    precommit.proc.write(std.bytes.of_str("$bar\nUsing config:\n$bar\n$text$bar\n"))
+    // Hidden changes go to the lasting folder: this one is gone at the end.
+    precommit.run.run(y, p, git_dir, x.dir, guard)?
+}

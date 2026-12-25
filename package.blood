@@ -1,0 +1,13 @@
+Package {
+    name: "precommit"
+    version: "0.1.0"
+    entry: "precommit.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    ffi: Ffi { symbols: ["access", "chdir", "chmod", "close", "getgid", "getuid", "grantpt", "open", "posix_openpt", "pthread_sigmask", "ptsname_r", "read", "tcgetattr", "tcsetattr", "unlockpt"] }
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "yaml", source: .Blood, caps: [] }
+        Dep { name: "zip", source: .Blood, caps: [] }
+    ]
+}

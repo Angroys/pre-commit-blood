@@ -1,0 +1,268 @@
+/// Downloads: ready-made builds of Node.js, Go and rustup, with the system's `curl` and `tar`.
+///
+/// How a `language_version` of Node.js turns into a release follows nodeenv.
+namespace precommit.fetch
+
+/// Downloads `url` to the file `to`.
+pub fn download(s: precommit.proc.Setup, url: str, to: str, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let code = get(s, url, to, guard)?
+    if code != "200" { fail precommit.fault.unexpected("HTTPError", "HTTP Error $code: $url") }
+}
+
+/// Answers the HTTP status.
+fn get(s: precommit.proc.Setup, url: str, to: str, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let (full, d) = s.long(["curl", "--silent", "--show-error", "--location", "--proto", "=https,http", "--retry", "2", "--output", to.clone(), "--write-out", "%{http_code}", url.clone()], "", guard)?
+    if d.code != 0 { fail precommit.proc.broken(full, d) }
+    d.text().trim()
+}
+
+fn json(s: precommit.proc.Setup, url: str, guard: precommit.proc.Guard) -> std.json.Value needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let dir = precommit.store.temp("tmp")?
+    let file = std.path.join(dir, "index.json")
+    try {
+        download(s, url, file, guard)?
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(file) ?? [])
+        let v = try { std.json.decode<std.json.Value>(text)? } catch { _ => fail precommit.fault.unexpected("JSONDecodeError", "cannot read $url") }
+        precommit.store.sweep(dir)
+        v
+    } catch { e => { precommit.store.sweep(dir); fail e } }
+}
+
+/// The items of a JSON list; of anything else, none.
+pub fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items.get(i).clone()) } }
+    out
+}
+
+fn text_at(v: std.json.Value, key: str) -> str {
+    let x = std.json.Value.get(v, key) ?? std.json.Value.Null
+    if x is .Str { value } { value.clone() } else { "" }
+}
+
+/// Unpacks a `.tar.gz` below `dir`, without the first `strip` folders of each name.
+fn untar(s: precommit.proc.Setup, file: str, dir: str, strip: u64, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    precommit.store.folder(dir)?
+    let _ = s.must(["tar", "-xzf", file.clone(), "-C", dir.clone(), "--strip-components=$strip"], "", guard)?
+}
+
+/// Unpacks an archive of our own.
+pub fn unpack(s: precommit.proc.Setup, base64: str, dir: str, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let tmp = precommit.store.temp("tmp")?
+    try {
+        let file = std.path.join(tmp, "a.tar.gz")
+        let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(base64), .Standard)? } catch { _ => [] }
+        try { precommit.store.put(file, bytes)? } catch { e => fail precommit.fault.io(e) }
+        untar(s, file, dir, 0, guard)?
+        precommit.store.sweep(tmp)
+    } catch { e => { precommit.store.sweep(tmp); fail e } }
+}
+
+/// The system and the machine, as `uname` names them, in lower case.
+fn machine(s: precommit.proc.Setup, guard: precommit.proc.Guard) -> (str, str) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let parts = s.must(["uname", "-sm"], "", guard)?.text().trim().lower().split(" ")
+    (parts[0].clone(), if parts.len() > 1 { parts[1].clone() } else { "" })
+}
+
+// ---- Go
+
+pub fn go_url(system: str, arch: str, version: str) -> str {
+    let a = match arch { "x86_64" => "amd64", "i386" => "386", "aarch64" | "armv8" => "arm64", "armv7l" => "armv6l", _ => arch.clone() }
+    "https://dl.google.com/go/go$version.$system-$a.tar.gz"
+}
+
+pub fn go(s: precommit.proc.Setup, dir: str, version: str, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let v = version.clone()
+    if v == "default" {
+        let first = std.json.Value.at(json(s, "https://go.dev/dl/?mode=json", guard)?, 0) ?? std.json.Value.Null
+        v = text_at(first, "version")
+        if v.starts_with("go") { v = v[2..].clone() }
+    }
+    let (system, arch) = machine(s, guard)?
+    precommit.store.folder(dir)?
+    let file = std.path.join(dir, "go.tar.gz")
+    let code = get(s, go_url(system, arch, v), file, guard)?
+    if code == "404" { fail precommit.fault.unexpected("ValueError", "Could not find a version matching your system requirements (os=$system; arch=$arch)") }
+    if code != "200" { fail precommit.fault.unexpected("HTTPError", "HTTP Error $code") }
+    untar(s, file, std.path.join(dir, ".go"), 1, guard)?
+    precommit.store.remove(file)?
+}
+
+// ---- Node.js
+
+fn shim(dir: str, node: str) -> str {
+    let shell = "#!/usr/bin/env sh\nexport NODE_PATH='$dir/lib/node_modules'\nexport NPM_CONFIG_PREFIX='$dir'\nexport npm_config_prefix='$dir'\n\nexec '$node' \"$$@\"\n"
+    shell
+}
+
+fn script(path: str, text: str) needs { std.sys.Fs, precommit.native.Native } fails { precommit.fault.Failure } {
+    precommit.store.write(path, text)?
+    let _ = precommit.native.Native.chmod(std.bytes.of_str("$path\0"), 0o755)
+}
+
+/// Puts Node.js into `dir`: the system's own behind a small script, or a release.
+pub fn node(s: precommit.proc.Setup, dir: str, version: str, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let bin = std.path.join(dir, "bin")
+    precommit.store.folder(bin)?
+    if version.lower() == "system" {
+        let .Some(exe) = s.which_of(["nodejs", "node"]) else { fail precommit.fault.unexpected("AssertionError", "Did not find nodejs or node system executable") }
+        precommit.store.folder(std.path.join(dir, "lib/node_modules"))?
+        script(std.path.join(bin, "node"), shim(dir, exe))?
+        script(std.path.join(bin, "shim"), shim(dir, exe))?
+    } else {
+        release(s, dir, version, guard)?
+        script(std.path.join(bin, "shim"), shim(dir, std.path.join(bin, "node")))?
+    }
+    if !precommit.store.exists(std.path.join(bin, "nodejs")) {
+        try { std.sys.Fs.symlink("node", std.path.join(bin, "nodejs"))? } catch { e => fail precommit.fault.io(e) }
+    }
+}
+
+fn release(s: precommit.proc.Setup, dir: str, version: str, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let (system, machine) = machine(s, guard)?
+    let musl = system == "linux" && machine == "x86_64" && precommit.store.exists("/lib/ld-musl-x86_64.so.1") && !precommit.store.exists("/lib64/ld-linux-x86-64.so.2")
+    let base = "https://${if musl || machine == "riscv64" { "unofficial-builds.nodejs.org" } else { "nodejs.org" }}/download/release"
+    let v = version.clone()
+    if !exact(v) {
+        let index = items_of(json(s, "$base/index.json", guard)?)
+        let build = if musl { "linux-x64-musl" } else if machine == "riscv64" { "linux-riscv64" } else { "" }
+        v = pick(version, index, build)?
+    }
+    if v.starts_with("v") { v = v[1..].clone() }
+    let arch = match machine {
+        "x86" | "i686" => "x86", "x86_64" | "amd64" | "i86pc" => "x64", "armv8l" => "armv7l", "aarch64" | "arm64" | "armv8" => "arm64", _ => machine.clone()
+    }
+    let file = std.path.join(dir, "node.tar.gz")
+    let url = "$base/v$v/node-v$v-$system-$arch${if musl { "-musl" } else { "" }}.tar.gz"
+    let code = get(s, url, file, guard)?
+    // Before Node.js 16 there were no builds for Apple's own chips; the Intel ones run there too.
+    if code == "404" && system == "darwin" && arch == "arm64" { url = "$base/v$v/node-v$v-darwin-x64.tar.gz"; code = get(s, url, file, guard)? }
+    if code != "200" { fail precommit.fault.unexpected("HTTPError", "HTTP Error $code: $url") }
+    untar(s, file, dir, 1, guard)?
+    precommit.store.remove(file)?
+}
+
+@derive(Copy, Eq)
+struct Release { major: u64, minor: u64, patch: u64 }
+
+fn Release.below(a: Release, b: Release) -> bool { a.major < b.major || (a.major == b.major && (a.minor < b.minor || (a.minor == b.minor && a.patch < b.patch))) }
+
+/// `from` is allowed, `to` is not.
+@derive(Copy)
+struct Range { from: Release, to: Release }
+
+const TOP: Release = Release { major: 0xFFFF_FFFF, minor: 0, patch: 0 }
+
+fn release_of(text: str) -> Option<Release> {
+    let t = if text.starts_with("v") { text[1..].clone() } else { text.clone() }
+    if t.contains("-") { return .None }
+    let p = t.split(".")
+    if p.len() != 3 { return .None }
+    let n: Vec<u64> = []
+    for x in p { n.push(try { std.num.parse_u64(x)? } catch { _ => return .None }) }
+    .Some(Release { major: n[0], minor: n[1], patch: n[2] })
+}
+
+/// A whole version, which needs no look at the list of releases.
+fn exact(text: str) -> bool { release_of(if precommit.words.index(text, "+") is .Some(i) { text[0..i].clone() } else { text.clone() }).is_some() }
+
+/// One comparison of an npm range, like `^18.2` or `>=20`. `.None` when it is not one.
+fn comparator(text: str) -> Option<Range> {
+    let op = ""
+    for o in ["^", "~", ">=", "<=", ">", "<", "="] { if op == "" && text.starts_with(o) { op = o.clone() } }
+    let t = text[op.len()..].trim()
+    if t.starts_with("v") { t = t[1..].clone() }
+    let parts = t.split(".")
+    if parts.len() > 3 { return .None }
+    let n: Vec<u64> = []
+    let open = false
+    for p in parts {
+        if p == "x" || p == "X" || p == "*" { open = true; continue }
+        let v = try { std.num.parse_u64(p)? } catch { _ => return .None }
+        if !open { n.push(v) }
+    }
+    let zero = Release { major: 0, minor: 0, patch: 0 }
+    if n.len() == 0 { return .Some(Range { from: zero, to: TOP }) }
+    let count = n.len()
+    while n.len() < 3 { n.push(0) }
+    let low = Release { major: n[0], minor: n[1], patch: n[2] }
+    let next_major = Release { major: n[0] + 1, minor: 0, patch: 0 }
+    let next_minor = Release { major: n[0], minor: n[1] + 1, patch: 0 }
+    let after = Release { major: n[0], minor: n[1], patch: n[2] + 1 }
+    let end = if count == 1 { next_major } else if count == 2 { next_minor } else { after }
+    .Some(match op {
+        "^" => Range { from: low, to: if count == 1 || n[0] > 0 { next_major } else if count == 2 || n[1] > 0 { next_minor } else { after } }
+        "~" => Range { from: low, to: if count == 1 { next_major } else { next_minor } }
+        ">" => Range { from: end, to: TOP }
+        "<=" => Range { from: zero, to: end }
+        ">=" => Range { from: low, to: TOP }
+        "<" => Range { from: zero, to: low }
+        _ => Range { from: low, to: end }
+    })
+}
+
+/// An npm range: alternatives, each with comparisons that all have to hold.
+fn ranges(spec: str) -> Option<Vec<Vec<Range>>> {
+    let out: Vec<Vec<Range>> = []
+    for alternative in spec.split("||") {
+        let words: Vec<str> = [w.clone() for w in alternative.split(" ") if w.len() > 0]
+        if words.len() == 0 { return .None }
+        if words.contains("-") {
+            if words.len() != 3 || words[1] != "-" { return .None }
+            words = [">=${words[0]}", "<=${words[2]}"]
+        }
+        let all: Vec<Range> = []
+        for w in words {
+            let .Some(r) = comparator(w) else { return .None }
+            all.push(r)
+        }
+        out.push(all)
+    }
+    .Some(out)
+}
+
+fn allowed(v: Release, all: Vec<Vec<Range>>) -> bool {
+    for alternative in all {
+        let ok = true
+        for r in alternative { if v.below(r.from) || !v.below(r.to) { ok = false } }
+        if ok { return true }
+    }
+    false
+}
+
+/// The release that `spec` asks for, from nodejs.org's list, which has the newest first.
+fn pick(spec: str, index: Vec<std.json.Value>, build: str) -> str fails { precommit.fault.Failure } {
+    let word = spec.lower()
+    let latest = word == "default" || word == "latest"
+    let all = ranges(spec)
+    // Names of nightly builds and the like are taken as they are.
+    if !latest && word != "lts" && all.is_none() { return spec.clone() }
+    let best: Option<Release> = .None
+    for e in index {
+        let .Some(v) = release_of(text_at(e, "version")) else { continue }
+        if build.len() > 0 {
+            let has = false
+            for f in items_of(std.json.Value.get(e, "files") ?? std.json.Value.Null) { if f is .Str { value } && value == build { has = true } }
+            if !has { continue }
+        }
+        if latest { return "${v.major}.${v.minor}.${v.patch}" }
+        if word == "lts" {
+            if (std.json.Value.get(e, "lts") ?? std.json.Value.Null) is .Str { .. } { return "${v.major}.${v.minor}.${v.patch}" }
+            continue
+        }
+        if allowed(v, all ?? []) && (best is .None || (best ?? v).below(v)) { best = .Some(v) }
+    }
+    let .Some(v) = best else { fail precommit.fault.unexpected("CalledProcessError", "No available node.js version matches '$spec'") }
+    "${v.major}.${v.minor}.${v.patch}"
+}
+
+test "releases of Node.js" {
+    let index = items_of(std.json.decode<std.json.Value>("[{\"version\":\"v25.0.0-rc.1\",\"lts\":false},{\"version\":\"v24.1.0\",\"lts\":false},{\"version\":\"v22.3.1\",\"lts\":\"Jod\"},{\"version\":\"v22.3.0\",\"lts\":\"Jod\"},{\"version\":\"v0.4.2\",\"lts\":false},{\"version\":\"v0.4.1\",\"lts\":false}]")?)
+    assert pick("default", index, "")? == "24.1.0" && pick("lts", index, "")? == "22.3.1" && pick("22", index, "")? == "22.3.1"
+    assert pick("^0.4.1", index, "")? == "0.4.2" && pick("<=0.4.1", index, "")? == "0.4.1" && pick("22.3.0 - 22.3.0", index, "")? == "22.3.0"
+    assert pick(">22 <24 || 0.4.x", index, "")? == "0.4.2" && pick("nightly-7", index, "")? == "nightly-7"
+    assert (try { let _ = pick("99", index, "")?; false } catch { _ => true })
+    assert exact("18.1.0") && exact("v18.1.0+x") && !exact("18.1") && !exact("lts")
+}
+
+test "Go downloads" { assert go_url("linux", "x86_64", "1.22.0") == "https://dl.google.com/go/go1.22.0.linux-amd64.tar.gz" }

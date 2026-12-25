@@ -1,0 +1,41 @@
+namespace precommit.pyre
+
+/// The first match, as `lo-hi`; empty without one.
+fn hit(pattern: str, text: str, bytes: bool) -> str {
+    try {
+        let w = Work.new()
+        if compile(pattern, bytes, false, false)?.search(std.bytes.of_str(text), mut w)? is .Some(m) { "${m.0}-${m.1}" } else { "" }
+    } catch { Bad { why } => "bad: $why", Endless {} => "endless" }
+}
+
+test "matches like Python" {
+    assert hit("a|ab", "xab", true) == "1-2" && hit("(a|ab)(c|bcd)(d*)", "abcd", true) == "0-4"
+    assert hit("a{2,3}?", "aaaa", true) == "0-2" && hit("a{,2}", "aaaa", true) == "0-2" && hit("a{", "a{", true) == "0-2"
+    assert hit(r"(\w+) \1", "ab cd cd", true) == "3-8" && hit(r"(?P<q>x)(?P=q)", "axx", true) == "1-3"
+    assert hit(r"(a)?(?(1)b|c)", "ab", true) == "0-2" && hit(r"(a)?(?(1)b|c)", "xc", true) == "1-2"
+    assert hit(r"(?<=ab)c", "abc", true) == "2-3" && hit(r"(?<!ab)c", "abc", true) == "" && hit(r"(?=(a+))a*b\1", "baaabac", true) == "3-6"
+    assert hit(r"(?>a+)ab", "aaab", true) == "" && hit("a++b", "aaab", true) == "0-4" && hit("^(?:ab|a)*+b", "ab", true) == ""
+    assert hit("(?:a|b)*?c", "abac", true) == "0-4" && hit("(?:|a)+b", "aab", true) == "0-3" && hit("(a*)*", "b", true) == "0-0"
+    assert hit(r"a\Z", "a\n", true) == "" && hit("a$", "a\n", true) == "0-1" && hit("(?m)^b$", "a\nb\n", true) == "2-3"
+    assert hit("(?x) a b # c\n c", "abc", true) == "0-3" && hit("(?i:A)b", "ab", true) == "0-2" && hit("(?i)A(?-i:B)", "ab", true) == ""
+    assert hit(".*foo.*bar", "xxfooyybar", true) == "0-10" && hit("[]a]+", "x]a", true) == "1-3" && hit(r"[^\W\d]+", "12ab", true) == "2-4"
+}
+
+test "bytes and text" {
+    assert hit("é", "xé", true) == "1-3" && hit("(?i)É", "é", true) == "" && hit("(?i)É", "é", false) == "0-2"
+    assert hit(r"\w", "é", true) == "" && hit(r"^\w$", "é", false) == "0-2" && hit(r"^\d+$", "٣٤", false) == "0-4"
+    assert hit(r"(?a)\w", "é", false) == "" && hit("^.$", "中", false) == "0-3" && hit(r"\u00e9", "é", false) == "0-2"
+    assert hit("(?i)[a-z]", "\u{212a}", false) == "0-3" && hit("(?i)[^k]", "\u{212a}", false) == ""
+}
+
+test "refuses what Python refuses" {
+    for p in ["(", ")", "a)", "[a", "*a", "a**", "^*", "x{3,1}", "\\", r"\q", r"\1", r"(\1)", "(?<=a*)b", "a(?i)b", "a|(?i)b", "(?P<1>a)", "(?P<a>x)(?P<a>y)", "(?P=z)", "(?z)", "(?i-i:a)", "[b-a]", r"[\w-a]", "(?(1)a|b)", "(?(2)a|b)(c)", "(?<x)", r"\x1", "(?#a"] {
+        assert hit(p, "", false).starts_with("bad: ")
+    }
+    assert hit(r"\u00e9", "", true).starts_with("bad: ") && hit("(?u)a", "", true).starts_with("bad: ") && hit("(?L)a", "", false).starts_with("bad: ")
+}
+
+test "long input" {
+    let long = std.text.repeat("ab", 100_000)
+    assert hit("(?:a|b)*c", "${long}c", true) == "0-200001" && hit("^(?:ab)+$", long, true) == "0-200000"
+}

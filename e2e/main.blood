@@ -1,0 +1,321 @@
+/// End-to-end tests: `blood run precommit.e2e.main -- /absolute/path/to/pre-commit-blood`.
+/// Everything happens in a temporary folder with its own HOME, and no git configuration is read.
+namespace precommit.e2e
+
+struct Broken { why: str }
+
+struct Lab { dir: str, repo: str, tool: str, s: precommit.proc.Setup }
+
+const CONFIG: str = ".pre-commit-config.yaml"
+
+fn check(ok: bool, what: str) fails { Broken } { if !ok { fail Broken { why: what.clone() } } }
+
+/// A repository with one commit: a.txt, b.txt, d/c.txt and a binary file.
+fn Lab.new(dir: str, tool: str, hooks: str) -> Lab needs { precommit.native.World } fails { Broken, std.sys.IoError } {
+    std.sys.Fs.remove_tree(dir) ?? ()
+    let repo = "$dir/repo"
+    std.sys.Fs.make_dir_all("$repo/d")?
+    std.sys.Fs.make_dir_all("$dir/home")?
+    let env: Vec<str> = []
+    for kv in precommit.proc.environment() { if !kv.starts_with("GIT_") && !kv.starts_with("PRE_COMMIT") && !kv.starts_with("SKIP=") { env.push(kv.clone()) } }
+    let s = precommit.proc.Setup { env, color: false }
+    for kv in [("HOME", "$dir/home"), ("XDG_CACHE_HOME", "$dir/cache"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.test"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.test")] { s.set(kv.0, kv.1) }
+    let lab = Lab { dir: dir.clone(), repo, tool: tool.clone(), s }
+    lab.write("a.txt", "a\n")?
+    lab.write("b.txt", "b\n")?
+    lab.write("d/c.txt", "c\n")?
+    lab.write("bin", "\0\x01\x02")?
+    lab.write(CONFIG, "repos:\n- repo: local\n  hooks:\n$hooks")?
+    let _ = lab.sh("git init -q -b main && git add -A && git commit -qnm one")?
+    lab
+}
+
+fn hook(id: str, script: str) -> str { "  - {id: $id, name: $id, language: system, pass_filenames: false, always_run: true, entry: \"sh -c '$script'\"}\n" }
+
+fn Lab.write(l: Lab, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("${l.repo}/$name", .Truncate)?
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text)) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn Lab.read(l: Lab, name: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read("${l.repo}/$name") ?? std.bytes.of_str("<missing>")) }
+
+/// Runs a shell script in the repository; its output. Fails when it does.
+fn Lab.sh(l: Lab, script: str) -> str needs { precommit.native.World } fails { Broken } {
+    let done = precommit.proc.capture(["sh", "-c", "cd '${l.repo}' && { $script\n}"], l.s.env, .Capture)
+    if done.code != 0 { fail Broken { why: "`$script` gave ${done.code}: ${done.text()}${std.text.from_utf8_lossy(done.err)}" } }
+    done.text()
+}
+
+/// Runs the tool; `"CODE\n"` and then its output.
+fn Lab.run(l: Lab, args: str) -> str needs { precommit.native.World } fails { Broken } { l.sh("'${l.tool}' $args > ../out 2>&1; echo $$?; cat ../out")? }
+
+/// Everything git can see, staged or not, and the contents of untracked files.
+fn Lab.state(l: Lab) -> str needs { precommit.native.World } fails { Broken } {
+    l.sh("git ls-files -s; git status --porcelain; git diff --binary; git ls-files -o | sort | while read -r f; do echo \"== $$f\"; cat \"$$f\"; done; ls -lR . | awk '{print $$1, $$5, $$NF}'")?
+}
+
+/// Unstaged edits of every kind next to a staged one.
+fn Lab.dirty(l: Lab) needs { precommit.native.World } fails { Broken, std.sys.IoError } {
+    l.write("a.txt", "a\nstaged\n")?
+    let _ = l.sh("git add a.txt; echo unstaged >> a.txt; rm b.txt; chmod +x d/c.txt; printf '\\0\\7\\7' > bin; echo untracked > u; echo new > n; git add -N n")?
+}
+
+fn pause(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+
+fn Lab.wait_for(l: Lab, name: str) needs { std.sys.Clock, std.sys.Fs } fails { Broken } {
+    for _ in 0..1000 {
+        if std.sys.Fs.exists("${l.dir}/$name") ?? false { return }
+        pause(10)
+    }
+    fail Broken { why: "$name did not appear" }
+}
+
+/// Starts a run, waits until its hook runs, sends `signals` to it, and answers its exit code.
+fn Lab.interrupted(l: Lab, signals: Vec<i32>) -> i64 needs { precommit.native.World } fails { Broken, std.sys.IoError } {
+    let cmd = std.sys.command(l.tool)
+    cmd.args = ["run"]
+    cmd.cwd = l.repo.clone()
+    cmd.env = .Some(l.s.env.clone())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: "${l.dir}/out" }, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    let failed: Option<Broken> = .None
+    try { l.wait_for("started")? } catch { e => { failed = .Some(e) } }
+    for sig in signals { std.sys.Process.kill(child.pid().to_u64(), sig) ?? (); pause(3) }
+    let code = precommit.proc.code_of(child.close_exit()?)
+    if failed is .Some(e) { fail e }
+    code
+}
+
+fn stash_tests(dir: str, tool: str) needs { precommit.native.World } fails { Broken, std.sys.IoError } {
+    let l = Lab.new(dir, tool, hook("see", "cat a.txt b.txt; ls n; test ! -x d/c.txt"))?
+    l.dirty()?
+    let before = l.state()?
+    let out = l.run("run -v")?
+    check(out.contains("\na\nstaged\nb\n") && !out.contains("\nunstaged\n") && out.contains("Passed"), "hooks must see staged content only: $out")?
+    check(l.state()? == before, "unstaged edits must come back")?
+    precommit.proc.say("ok   hides and restores edits, deletions, modes, binary and intent-to-add files")
+
+    l = Lab.new(dir, tool, hook("bad", "exit 3"))?
+    l.dirty()?
+    before = l.state()?
+    check(l.run("run")?.starts_with("1\n") && l.state()? == before, "after a failing hook")?
+    precommit.proc.say("ok   restores after a failing hook")
+
+    l = Lab.new(dir, tool, hook("fix", "echo fixed >> a.txt; rm -r d; echo x > b.txt"))?
+    l.dirty()?
+    before = l.state()?
+    out = l.run("run")?
+    check(out.starts_with("1\n") && out.contains("Rolling back fixes") && l.state()? == before, "after conflicting fixes: $out")?
+    precommit.proc.say("ok   drops hook fixes that conflict with unstaged edits")
+
+    l = Lab.new(dir, tool, hook("fix", "echo fixed >> b.txt"))?
+    let _ = l.sh("echo s >> a.txt; git add a.txt; echo u >> d/c.txt")?
+    check(l.run("run")?.contains("files were modified") && l.read("b.txt") == "b\nfixed\n" && l.read("d/c.txt") == "c\nu\n", "fix and edit must both stay")?
+    precommit.proc.say("ok   keeps hook fixes elsewhere")
+
+    l = Lab.new(dir, tool, hook("ok", "true"))?
+    let _ = l.sh("git update-index --assume-unchanged a.txt; echo mine >> a.txt; echo u >> b.txt")?
+    let _ = l.run("run")?
+    check(l.read("a.txt") == "a\nmine\n" && l.read("b.txt") == "b\nu\n", "assume-unchanged edits must stay")?
+    precommit.proc.say("ok   leaves assume-unchanged edits alone")
+
+    l = Lab.new(dir, tool, hook("ok", "true"))?
+    l.dirty()?
+    before = l.state()?
+    let _ = l.sh("'${l.tool}' run --files nothing >/dev/null && chmod 500 ../cache/pre-commit")?
+    check(l.run("run")?.starts_with("1\n") && l.state()? == before, "a store that can't be written")?
+    let _ = l.sh("chmod 700 ../cache/pre-commit")?
+    precommit.proc.say("ok   touches nothing when it can't save a patch")
+
+    l = Lab.new(dir, tool, hook("ok", "true"))?
+    let _ = l.sh("echo u >> b.txt; echo u >> d/c.txt; chmod 500 d; chmod 400 d/c.txt")?
+    before = l.state()?
+    out = l.run("run")?
+    let after = l.state()?
+    let _ = l.sh("chmod 700 d")?
+    check(out.starts_with("1\n") && after == before, "a checkout that fails halfway: $out")?
+    precommit.proc.say("ok   puts everything back when git can't clear a file")
+
+    // As if the run was killed while git was clearing files: one is done, two are not.
+    l = Lab.new(dir, tool, hook("ok", "true"))?
+    let _ = l.sh("echo u >> b.txt; echo u >> d/c.txt; echo u >> a.txt")?
+    before = l.state()?
+    let _ = l.sh("mkdir -p ../cache; git diff-index --binary HEAD -- > ../cache/p; printf '%s\\n0\\n' '${l.dir}/cache/p' > .git/pre-commit-blood-stash; git checkout -q b.txt")?
+    check(l.run("run")?.contains("pre-commit-blood restore"), "an unfinished run must be noticed")?
+    out = l.run("restore")?
+    check(out.starts_with("0\n") && l.state()? == before, "half-cleared files: $out")?
+    precommit.proc.say("ok   recovers when killed while files were being cleared")
+
+    l = Lab.new(dir, tool, hook("ok", "echo loud; exit 1"))?
+    l.dirty()?
+    before = l.state()?
+    let _ = l.sh("'${l.tool}' run | true; '${l.tool}' run >&- 2>&-; true")?
+    check(l.state()? == before, "closed output")?
+    precommit.proc.say("ok   restores when nobody reads the output")
+}
+
+fn signal_tests(dir: str, tool: str) needs { precommit.native.World } fails { Broken, std.sys.IoError } {
+    let wait = hook("wait", "touch ../started; sleep 20")
+    for sig in [1i32, 2, 3, 15] {
+        let l = Lab.new(dir, tool, wait)?
+        l.dirty()?
+        let before = l.state()?
+        let code = l.interrupted([sig])?
+        check(code == 128 + sig.to_i64() && l.state()? == before, "signal $sig gave $code")?
+    }
+    precommit.proc.say("ok   restores after HUP, INT, QUIT and TERM")
+
+    let l = Lab.new(dir, tool, wait)?
+    l.dirty()?
+    let before = l.state()?
+    let many: Vec<i32> = [if i % 2 == 0 { 2 } else { 15 } for i in 0..150]
+    let code = l.interrupted(many)?
+    check((code == 130 || code == 143) && l.state()? == before, "many signals gave $code")?
+    precommit.proc.say("ok   restores while signals keep coming")
+
+    l = Lab.new(dir, tool, hook("deaf", "trap : INT TERM; touch ../started; while :; do sleep 1; done"))?
+    l.dirty()?
+    before = l.state()?
+    check(l.interrupted([15])? == 143 && l.state()? == before, "a hook that ignores signals")?
+    precommit.proc.say("ok   kills a hook that ignores signals")
+
+    l = Lab.new(dir, tool, wait)?
+    l.dirty()?
+    before = l.state()?
+    check(l.interrupted([9])? == 0 - 9 && l.state()? != before, "kill -9 leaves the changes hidden")?
+    let out = l.run("run")?
+    check(out.starts_with("1\n") && out.contains("pre-commit-blood restore"), "the next run must refuse: $out")?
+    out = l.run("restore")?
+    check(out.starts_with("0\n"), "restore: $out")?
+    let _ = l.sh("git add -N n")?
+    check(l.state()? == before && l.run("restore")?.contains("Nothing to restore"), "restore after kill -9")?
+    precommit.proc.say("ok   recovers from kill -9 with `restore`")
+}
+
+fn two_at_once(dir: str, tool: str) needs { precommit.native.World } fails { Broken, std.sys.IoError } {
+    let l = Lab.new(dir, tool, hook("wait", "touch ../started; sleep 1"))?
+    l.dirty()?
+    let before = l.state()?
+    let out = l.sh("'${l.tool}' run > ../first & while [ ! -e ../started ]; do sleep 0.05; done; '${l.tool}' run; '${l.tool}' restore; wait")?
+    check(out.contains("Another pre-commit-blood") && out.contains("is still using") && l.state()? == before, "two runs: $out")?
+    precommit.proc.say("ok   refuses a second run while one holds changes")
+}
+
+/// Random edits, random hooks, a signal at a random moment: the edits always survive.
+fn random_tests(dir: str, tool: str) needs { precommit.native.World } fails { Broken, std.sys.IoError } {
+    let seed: u64 = 20240607
+    let kept: u64 = 0
+    for round in 0..30 {
+        let edits = ""
+        for f in 0..12 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let n = (seed / 65536) % 7
+            edits.push(match n {
+                0 => "echo s$round >> f$f; git add f$f; echo u >> f$f\n"
+                1 => "rm f$f\n"
+                2 => "printf 'no newline $seed' > f$f\n"
+                3 => "chmod +x f$f; echo ' x ' >> f$f\n"
+                4 => "rm f$f; ln -s a.txt f$f\n"
+                5 => "echo n$round > new$f; git add new$f; printf '\\0$seed' > new$f\n"
+                _ => "printf 'x\\r\\n' >> f$f; git add f$f\n"
+            })
+        }
+        let kind = (seed / 1024) % 3
+        let l = Lab.new(dir, tool, hook("h", if kind == 0 { "touch ../started; sleep 0.02" } else if kind == 1 { "for f in f*; do echo z >> $$f; done; touch ../started; sleep 5" } else { "touch ../started; rm -f f1 f2 f3; sleep 0.05; exit 1" }))?
+        let _ = l.sh("for i in 0 1 2 3 4 5 6 7 8 9 10 11; do seq 1 $$i > f$$i; done; git add -A; git commit -qnm two\n$edits")?
+        let before = l.state()?
+        let code = l.interrupted(if kind == 1 { [15] } else { [] })?
+        if kind == 1 { check(code == 143, "round $round gave $code")? }
+        let after = l.state()?
+        // Without conflicts a fix may stay; the edits are what must not change.
+        if after != before {
+            let _ = l.sh("git diff > ../now")?
+            check(l.sh("cat ../out")?.contains("Restored changes"), "round $round lost edits:\n$before\n---\n$after")?
+            kept += 1
+        }
+    }
+    precommit.proc.say("ok   30 random working trees survive ($kept kept a hook's own changes)")
+}
+
+fn install_tests(dir: str, tool: str) needs { precommit.native.World } fails { Broken, std.sys.IoError } {
+    let l = Lab.new(dir, tool, hook("no-bad", "! grep -q bad a.txt"))?
+    check(l.run("install")?.contains("installed at .git/hooks/pre-commit"), "install")?
+    let _ = l.sh("echo bad >> a.txt; git add a.txt; ! git commit -qm no 2>/dev/null; echo good > a.txt; git add a.txt; echo later >> b.txt; git commit -qm yes")?
+    check(l.sh("git log --oneline | wc -l")?.trim() == "2" && l.read("b.txt") == "b\nlater\n", "commits")?
+    // Commits of named files give hooks an index of their own.
+    let _ = l.sh("echo more >> a.txt; git commit -qm three a.txt")?
+    check(l.sh("git show --stat --format= HEAD")?.contains("a.txt") && l.read("b.txt") == "b\nlater\n", "partial commit")?
+    let _ = l.sh("mkdir -p sub; cd sub; '${l.tool}' uninstall")?
+    check(!(std.sys.Fs.exists("${l.repo}/.git/hooks/pre-commit") ?? true), "uninstall")?
+    precommit.proc.say("ok   install, commit and uninstall")
+
+    let _ = l.sh("printf '#!/bin/sh\\necho legacy ran >&2\\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit")?
+    check(l.run("install")?.contains("migration mode"), "migration mode")?
+    check(l.sh("git commit --allow-empty -m x 2>&1")?.contains("legacy ran"), "the earlier hook must run")?
+    check(l.run("uninstall")?.contains("Restored previous hooks") && l.sh("cat .git/hooks/pre-commit")?.contains("legacy ran"), "the earlier hook must come back")?
+    precommit.proc.say("ok   keeps an earlier hook")
+
+    l = Lab.new(dir, tool, "  - {id: p, name: p, language: system, pass_filenames: false, always_run: true, stages: [pre-push], entry: \"sh -c 'echo from=$$PRE_COMMIT_FROM_REF remote=$$PRE_COMMIT_REMOTE_NAME >> ../pushed'\"}\n  - {id: m, name: m, language: system, stages: [commit-msg], entry: grep -q ticket}\n")?
+    let _ = l.sh("'${l.tool}' install -t pre-push -t commit-msg; git init -q --bare ../bare; git remote add origin ../bare; git push -q origin main 2>/dev/null; ! git commit --allow-empty -qm nothing 2>/dev/null; git commit --allow-empty -qm ticket; git push -q origin main 2>/dev/null")?
+    let pushed = l.sh("cat ../pushed; git rev-parse HEAD~1")?
+    let lines = pushed.split("\n")
+    check(lines.len() >= 3 && lines[0] == "from= remote=origin" && lines[1] == "from=${lines[2]} remote=origin", "pre-push: $pushed")?
+    precommit.proc.say("ok   pre-push and commit-msg")
+
+    l = Lab.new(dir, tool, hook("x", "true"))?
+    let out = l.sh("'${l.tool}' install >/dev/null; git rm -q --cached $CONFIG; rm $CONFIG; git commit -qm no 2>&1 || true; PRE_COMMIT_ALLOW_NO_CONFIG=1 git commit -qm yes 2>&1; git worktree add -q ../tree 2>/dev/null; cd ../tree; '${l.tool}' uninstall")?
+    check(out.contains("No $CONFIG file was found") && out.contains("Skipping") && out.contains("pre-commit uninstalled"), "no configuration: $out")?
+    precommit.proc.say("ok   a missing configuration, and worktrees")
+}
+
+/// Hooks out of another repository, and the commands around them.
+fn repository_tests(dir: str, tool: str) needs { precommit.native.World } fails { Broken, std.sys.IoError } {
+    let l = Lab.new(dir, tool, hook("x", "true"))?
+    let _ = l.sh("mkdir ../hooks; cd ../hooks; git init -q -b main; printf '#!/bin/sh\necho one \"$$@\"\n' > say; chmod +x say; printf -- '- {id: say, name: say, entry: say, language: script, verbose: true, files: a.txt}\n' > .pre-commit-hooks.yaml; git add -A; git commit -qm one; git tag v1; sed -i.old s/one/two/ say; rm say.old; git add -A; git commit -qm two; git tag v2")?
+    l.write(CONFIG, "-   repo: ../hooks\n    sha: v1  # keep\n    hooks:\n    -   id: say\n")?
+    let _ = l.sh("git add -A")?
+    check(l.run("migrate-config")?.contains("has been migrated") && l.read(CONFIG).contains("    rev: v1  # keep\n"), "migrate-config: ${l.read(CONFIG)}")?
+    let _ = l.sh("git add -A")?
+    let out = l.run("run -a")?
+    check(out.starts_with("0\n") && out.contains("Initializing environment for ../hooks.") && out.contains("\none a.txt\n"), "a hook from a repository: $out")?
+    check(!l.run("run -a")?.contains("Initializing"), "the second run needs no download")?
+    precommit.proc.say("ok   runs hooks from another repository, and migrates old configurations")
+
+    check(l.run("autoupdate")?.contains("[../hooks] updating v1 -> v2") && l.read(CONFIG).contains("    rev: v2  # keep\n"), "autoupdate: ${l.read(CONFIG)}")?
+    let _ = l.sh("git add -A")?
+    check(l.run("run -a")?.contains("\ntwo a.txt\n"), "the new version")?
+    check(l.run("gc")?.contains("1 repo(s) removed."), "gc")?
+    out = l.run("try-repo ../hooks say -a --ref v1")?
+    check(out.starts_with("0\n") && out.contains("Using config:") && out.contains("\none a.txt\n"), "try-repo: $out")?
+    check(l.run("clean")?.contains("Cleaned ") && l.sh("ls ../cache")?.trim().len() == 0, "clean")?
+    precommit.proc.say("ok   autoupdate, gc, try-repo and clean")
+
+    l.write(CONFIG, "repos:\n- repo: meta\n  hooks:\n  - id: check-hooks-apply\n  - id: check-useless-excludes\n- repo: local\n  hooks:\n  - {id: x, name: x, entry: x, language: system, files: nothing, exclude: nowhere}\n")?
+    let _ = l.sh("git add -A")?
+    out = l.run("run -a")?
+    check(out.starts_with("1\n") && out.contains("x does not apply to this repository") && out.contains("The exclude pattern 'nowhere' for x"), "meta hooks: $out")?
+    precommit.proc.say("ok   meta hooks")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, precommit.native.Native } {
+        let args = std.os.args()
+        if args.len() != 1 || !args[0].starts_with("/") { std.sys.Stdio.eprintln("usage: e2e /absolute/path/to/pre-commit-blood"); return 2 }
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = std.path.join(base, "pre-commit-blood-e2e-${std.sys.Process.pid()}")
+        let code: u8 = 0
+        try {
+            stash_tests(dir, args[0])?
+            signal_tests(dir, args[0])?
+            two_at_once(dir, args[0])?
+            install_tests(dir, args[0])?
+            repository_tests(dir, args[0])?
+            random_tests(dir, args[0])?
+        } catch {
+            Broken { why } => { precommit.proc.say("FAIL $why"); code = 1 }
+            std.sys.IoError { path, kind } => { precommit.proc.say("FAIL $path: ${kind.message()}"); code = 1 }
+        }
+        if code == 0 { std.sys.Fs.remove_tree(dir) ?? () } else { precommit.proc.say("The files are in $dir") }
+        code
+    }
+}
