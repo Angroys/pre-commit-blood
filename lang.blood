@@ -1,0 +1,853 @@
+/// The languages that hooks are written in: where each keeps its environment, how it is installed
+/// and what a hook's command looks like.
+namespace precommit.lang
+
+/// Answers that take a process to find out, kept for the rest of the run.
+pub struct Memo {
+    versions: Map<str, str>
+    pythons: Map<str, str>
+    lua: str
+    rootless: Option<bool>
+    /// Folders to delete at the end of an installation.
+    temps: Vec<str>
+}
+
+pub fn Memo.new() -> Memo { Memo { versions: Map.new(), pythons: Map.new(), lua: "", rootless: .None, temps: [] } }
+
+fn Memo.temp(mut m: Memo) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    m.temps.push(precommit.store.temp("tmp")?)
+    m.temps[m.temps.len() - 1].clone()
+}
+
+fn Memo.sweep(mut m: Memo) needs { std.sys.Fs, precommit.native.Native } {
+    for t in m.temps { precommit.store.sweep(t) }
+    m.temps = []
+}
+
+/// The name of a language's environments, or nothing for a language without them.
+pub fn folder(language: str) -> str {
+    match language {
+        "conda" => "conda", "coursier" => "coursier", "dart" => "dartenv", "docker" => "docker", "dotnet" => "dotnetenv"
+        "golang" => "golangenv", "haskell" => "hs_env", "julia" => "juliaenv", "lua" => "lua_env", "node" => "node_env"
+        "perl" => "perl_env", "python" => "py_env", "r" => "renv", "ruby" => "rbenv", "rust" => "rustenv", "swift" => "swift_env"
+        _ => ""
+    }
+}
+
+fn wrong(text: str) -> precommit.fault.Failure { precommit.fault.unexpected("AssertionError", text) }
+
+fn env_dir(h: precommit.config.Hook) -> str { std.path.join(h.prefix, "${folder(h.language)}-${h.language_version}") }
+
+fn sub(dir: str, name: str) -> str { std.path.join(dir, name) }
+
+/// Python's `repr` of a list of texts.
+pub fn listed(items: Vec<str>) -> str {
+    let parts: Vec<str> = [precommit.value.repr(i) for i in items]
+    "[${std.text.join(parts, ", ")}]"
+}
+
+fn needs_default(binary: str, version: str) fails { precommit.fault.Failure } {
+    if version != "default" { fail wrong("for now, pre-commit requires system-installed $binary -- you selected `language_version: $version`") }
+}
+
+fn no_deps(language: str, deps: Vec<str>) fails { precommit.fault.Failure } {
+    if deps.len() > 0 { fail wrong("for now, pre-commit does not support additional_dependencies for $language -- you selected `additional_dependencies: ${listed(deps)}`") }
+}
+
+/// Whether the system has a program that is not the user's own: shims of version managers don't
+/// work everywhere.
+fn installed(s: precommit.proc.Setup, name: str) -> bool needs { std.sys.Fs } {
+    let .Some(found) = s.which(name) else { return false }
+    let home = s.var("HOME")
+    !found.contains("/shims/") && (home == "/" || home.len() == 0 || !(found == home || found.starts_with("${std.path.normalize(home)}/")))
+}
+
+/// What `language_version: default` means here.
+pub fn default_version(s: precommit.proc.Setup, language: str, mut memo: Memo, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    if memo.versions.lookup(language) is .Some(v) { return v.clone() }
+    let system = match language {
+        "node" => installed(s, "node") && installed(s, "npm")
+        "ruby" => installed(s, "ruby") && installed(s, "gem")
+        "golang" => installed(s, "go")
+        "rust" => s.long(["cargo", "--version"], "/", guard)?.1.code == 0
+        _ => false
+    }
+    let v = if language == "python" { python_name(s, mut memo, guard)? } else if system { "system" } else { "default" }
+    memo.versions.insert(language.clone(), v.clone())
+    v
+}
+
+/// The files directly in `dir` that end with `end`.
+fn ending(dir: str, end: str) -> Vec<str> needs { std.sys.Fs } {
+    [e.name.clone() for e in std.sys.Fs.list(dir) ?? [] if e.name.ends_with(end)]
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File } catch { _ => false }
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { _ => false }
+}
+
+/// The environment that a hook runs in.
+pub fn patched(s: precommit.proc.Setup, h: precommit.config.Hook, mut memo: Memo, guard: precommit.proc.Guard) -> precommit.proc.Setup needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let e = s.clone()
+    let dir = env_dir(h)
+    let bin = sub(dir, "bin")
+    let version = h.language_version.clone()
+    match h.language {
+        "conda" => {
+            e.unset("PYTHONHOME")
+            e.unset("VIRTUAL_ENV")
+            e.set("CONDA_PREFIX", dir)
+            e.path_first([bin])
+        }
+        "coursier" => { e.path_first([dir.clone()]); e.set("COURSIER_CACHE", sub(dir, ".cs-cache")) }
+        "dart" | "dotnet" | "haskell" => e.path_first([bin])
+        "golang" => {
+            if version == "system" { e.path_first([bin]) } else {
+                e.set("GOROOT", sub(dir, ".go"))
+                e.set("GOTOOLCHAIN", "local")
+                e.path_first([bin, sub(dir, ".go/bin")])
+            }
+        }
+        "julia" => {
+            e.set("JULIA_LOAD_PATH", dir)
+            e.unset("JULIA_PROJECT")
+            e.set("JULIA_DEPOT_PATH", "${sub(dir, "depot")}:")
+        }
+        "lua" => {
+            if memo.lua.len() == 0 { memo.lua = s.must(["luarocks", "config", "--lua-ver"], "", guard)?.text().trim() }
+            e.path_first([bin])
+            let share = sub(dir, "share/lua/${memo.lua}")
+            e.set("LUA_PATH", "$share/?.lua;$share/?/init.lua;;")
+            e.set("LUA_CPATH", "${sub(dir, "lib/lua/${memo.lua}")}/?.so;;")
+        }
+        "node" => {
+            e.set("NODE_VIRTUAL_ENV", dir)
+            e.set("NPM_CONFIG_PREFIX", dir)
+            e.set("npm_config_prefix", dir)
+            e.unset("NPM_CONFIG_USERCONFIG")
+            e.unset("npm_config_userconfig")
+            e.set("NODE_PATH", sub(dir, "lib/node_modules"))
+            e.path_first([bin])
+        }
+        "perl" => {
+            let q = precommit.words.quote(dir)
+            e.path_first([bin])
+            e.set("PERL5LIB", sub(dir, "lib/perl5"))
+            e.set("PERL_MB_OPT", "--install_base $q")
+            e.set("PERL_MM_OPT", "INSTALL_BASE=$q INSTALLSITEMAN1DIR=none INSTALLSITEMAN3DIR=none")
+        }
+        "python" => {
+            e.set("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+            e.unset("PYTHONHOME")
+            e.set("VIRTUAL_ENV", dir)
+            e.path_first([bin])
+        }
+        "r" => { e.set("R_PROFILE_USER", sub(dir, "activate.R")); e.unset("RENV_PROJECT") }
+        "ruby" => {
+            e.set("GEM_HOME", sub(dir, "gems"))
+            e.unset("GEM_PATH")
+            e.set("BUNDLE_IGNORE_CONFIG", "1")
+            if version == "system" { e.path_first([sub(dir, "gems/bin")]) } else {
+                e.set("RBENV_ROOT", dir)
+                e.path_first([sub(dir, "gems/bin"), sub(dir, "shims"), bin])
+                if version != "default" { e.set("RBENV_VERSION", version) }
+            }
+        }
+        "rust" => {
+            e.path_first([bin])
+            if version != "system" { e.set("RUSTUP_TOOLCHAIN", toolchain(version)) }
+        }
+        "swift" => e.path_first([sub(dir, ".build/release")])
+        _ => {}
+    }
+    e
+}
+
+/// Why an environment has to be made again, or nothing.
+fn sick(s: precommit.proc.Setup, h: precommit.config.Hook, mut memo: Memo, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    match h.language {
+        "python" => python_sick(s, h, mut memo, guard)?
+        "node" => {
+            let code = patched(s, h, mut memo, guard)?.long(["node", "--version"], "", guard)?.1.code
+            if code != 0 { "`node --version` returned $code" } else { "" }
+        }
+        "r" => {
+            let then = r_run(s, h, "cat(renv::settings$$r.version())", [], env_dir(h), false, mut memo, guard)?
+            let now = r_run(s, h, "cat(as.character(getRversion()))", [], env_dir(h), false, mut memo, guard)?
+            if then == "NULL" || then == "" { "Hooks were installed with an unknown R version. R version for hook repo now set to $now" }
+            else if then != now { "Hooks were installed for R version $then, but current R executable has version $now" }
+            else { "" }
+        }
+        _ => ""
+    }
+}
+
+/// The note about the packages in an environment, as Python's `json.dumps` writes it.
+fn state(deps: Vec<str>) -> str {
+    let out = "{\"additional_dependencies\": ["
+    for i in 0..deps.len() {
+        if i > 0 { out.push(", ") }
+        out.push(json_text(deps[i]))
+    }
+    out.push("]}")
+    out
+}
+
+fn unit(c: u32) -> str { "\\u${precommit.dump.hex(c, 4).lower()}" }
+
+fn json_text(s: str) -> str {
+    let out = "\""
+    for c in precommit.words.scalars(s) {
+        match c {
+            '"' => out.push("\\\""), '\\' => out.push("\\\\"), '\n' => out.push("\\n"), '\r' => out.push("\\r"), '\t' => out.push("\\t")
+            8 => out.push("\\b"), 12 => out.push("\\f")
+            _ => if c >= 0x20 && c < 0x7F { out.push(std.text.from_scalar(c)) }
+                else if c < 0x10000 { out.push(unit(c)) }
+                else { out.push(unit(0xD800 + ((c - 0x10000) >> 10))); out.push(unit(0xDC00 + ((c - 0x10000) & 0x3FF))) }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Whether the hook's environment is there and works.
+pub fn ready(s: precommit.proc.Setup, h: precommit.config.Hook, mut memo: Memo, guard: precommit.proc.Guard) -> bool needs { precommit.native.World } fails { precommit.fault.Failure } {
+    if folder(h.language).len() == 0 { return true }
+    let dir = env_dir(h)
+    if !precommit.store.exists(sub(dir, ".install_state_v2")) {
+        // Written by old versions: only the first file, with the packages in it.
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(sub(dir, ".install_state_v1")) ?? [])
+        if text.len() == 0 || !same_packages(text, h.dependencies) { return false }
+    }
+    let why = sick(s, h, mut memo, guard)?
+    memo.sweep()
+    why.len() == 0
+}
+
+fn same_packages(text: str, deps: Vec<str>) -> bool {
+    let v = try { std.json.decode<std.json.Value>(text)? } catch { _ => return false }
+    let list = try { std.json.Value.get(v, "additional_dependencies")? } catch { _ => return false }
+    let found: Vec<str> = []
+    if !(list is .List { .. }) { return false }
+    for i in precommit.fetch.items_of(list) { if i is .Str { value } { found.push(value.clone()) } }
+    found == deps
+}
+
+pub fn install(s: precommit.proc.Setup, h: precommit.config.Hook, mut memo: Memo, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    s.info("Installing environment for ${h.src}.")
+    s.info("Once installed this environment will be reused.")
+    s.info("This may take a few minutes...")
+    let dir = env_dir(h)
+    // An earlier run may have stopped halfway.
+    precommit.store.remove(dir)?
+    try {
+        build(s, h, dir, mut memo, guard)?
+        let why = sick(s, h, mut memo, guard)?
+        if why.len() > 0 { fail wrong("BUG: expected environment for ${h.language} to be healthy immediately after install, please open an issue describing your environment\n\nmore info:\n\n$why") }
+        let v1 = sub(dir, ".install_state_v1")
+        precommit.store.write("${v1}staging", state(h.dependencies))?
+        try { std.sys.Fs.rename("${v1}staging", v1)? } catch { e => fail precommit.fault.io(e) }
+        precommit.store.write(sub(dir, ".install_state_v2"), "")?
+        memo.sweep()
+    } catch { e => { memo.sweep(); precommit.store.sweep(dir); fail e } }
+}
+
+fn build(s: precommit.proc.Setup, h: precommit.config.Hook, dir: str, mut memo: Memo, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let at = h.prefix.clone()
+    let deps = h.dependencies.clone()
+    let version = h.language_version.clone()
+    match h.language {
+        "conda" => {
+            needs_default("conda", version)?
+            let exe = if s.var("PRE_COMMIT_USE_MICROMAMBA").len() > 0 { "micromamba" } else if s.var("PRE_COMMIT_USE_MAMBA").len() > 0 { "mamba" } else { "conda" }
+            let _ = s.must([exe.clone(), "env", "create", "-p", dir.clone(), "--file", "environment.yml"], at, guard)?
+            if deps.len() > 0 { let _ = s.must(precommit.words.both([exe.clone(), "install", "-p", dir.clone()], deps), at, guard)? }
+        }
+        "coursier" => {
+            needs_default("coursier", version)?
+            let .Some(cs) = s.which_of(["cs", "coursier"]) else { fail wrong("pre-commit requires system-installed \"cs\" or \"coursier\" executables in the application search path") }
+            let e = patched(s, h, mut memo, guard)?
+            let sets: Vec<Vec<str>> = []
+            let channel = sub(at, ".pre-commit-channel")
+            if is_dir(channel) {
+                for f in std.sys.Fs.list(channel) ?? [] {
+                    let cut = f.name.rfind(".") ?? 0
+                    sets.push(["--default-channels=false", "--channel", channel.clone(), if cut > 0 { f.name[0..cut].clone() } else { f.name.clone() }])
+                }
+            } else if deps.len() == 0 { fail precommit.fault.fatal("FatalError", "expected .pre-commit-channel dir or additional_dependencies") }
+            if deps.len() > 0 { sets.push(deps) }
+            for set in sets {
+                let _ = e.must(precommit.words.both([cs.clone(), "fetch"], set), at, guard)?
+                let _ = e.must(precommit.words.both([cs.clone(), "install", "--dir", dir.clone()], set), at, guard)?
+            }
+        }
+        "dart" => { needs_default("dart", version)?; dart(s, h, dir, mut memo, guard)? }
+        "docker" => {
+            needs_default("docker", version)?
+            no_deps("docker", deps)?
+            docker_build(s, h, true, guard)?
+            precommit.store.folder(dir)?
+        }
+        "dotnet" => { needs_default("dotnet", version)?; no_deps("dotnet", deps)?; dotnet(s, h, dir, mut memo, guard)? }
+        "golang" => go(s, h, dir, guard)?
+        "haskell" => {
+            needs_default("haskell", version)?
+            let pkgs = precommit.words.both(ending(at, ".cabal"), deps)
+            if pkgs.len() == 0 { fail precommit.fault.fatal("FatalError", "Expected .cabal files or additional_dependencies") }
+            precommit.store.folder(sub(dir, "bin"))?
+            let _ = s.must(["cabal", "update"], at, guard)?
+            let _ = s.must(precommit.words.both(["cabal", "install", "--install-method", "copy", "--installdir", sub(dir, "bin")], pkgs), at, guard)?
+        }
+        "julia" => {
+            let e = patched(s, h, mut memo, guard)?
+            precommit.store.folder(dir)?
+            if !copy_first(at, dir, ["JuliaProject.toml", "Project.toml"])? { precommit.store.write(sub(dir, "Project.toml"), "")? }
+            let _ = copy_first(at, dir, ["JuliaManifest.toml", "Manifest.toml"])?
+            let _ = e.must(precommit.words.both(["julia", "--startup-file=no", "-e", JULIA.clone(), "--", dir.clone()], deps), at, guard)?
+        }
+        "lua" => {
+            needs_default("lua", version)?
+            let e = patched(s, h, mut memo, guard)?
+            precommit.store.folder(dir)?
+            for r in ending(at, ".rockspec") { let _ = e.must(["luarocks", "--tree", dir.clone(), "make", r.clone()], at, guard)? }
+            for d in deps { let _ = e.must(["luarocks", "--tree", dir.clone(), "install", d.clone()], at, guard)? }
+        }
+        "node" => {
+            let pkgs = if precommit.store.exists(sub(at, ".git")) && precommit.store.exists(sub(at, "package.json")) { precommit.words.both(["git+file://$at"], deps) } else { deps }
+            if pkgs.len() == 0 { fail wrong("`language: node` must have package.json or additional_dependencies") }
+            precommit.fetch.node(s, dir, version, guard)?
+            let e = precommit.store.without_git(patched(s, h, mut memo, guard)?)
+            let _ = e.must(precommit.words.both(["npm", "install", "--allow-git=root", "--install-links", "-g"], pkgs), at, guard)?
+        }
+        "perl" => {
+            needs_default("perl", version)?
+            let _ = patched(s, h, mut memo, guard)?.must(precommit.words.both(["cpan", "-T", "."], deps), at, guard)?
+        }
+        "python" => python(s, h, dir, mut memo, guard)?
+        "r" => r_install(s, h, dir, mut memo, guard)?
+        "ruby" => ruby(s, h, dir, mut memo, guard)?
+        "rust" => rust(s, h, dir, mut memo, guard)?
+        "swift" => {
+            needs_default("swift", version)?
+            no_deps("swift", deps)?
+            precommit.store.folder(dir)?
+            let _ = s.must(["swift", "build", "--package-path", at.clone(), "-c", "release", "--build-path", sub(dir, ".build")], "", guard)?
+        }
+        _ => fail wrong("This language is not installable")
+    }
+}
+
+/// Sets up the environment that a hook repository describes, and adds packages to it.
+const JULIA: str = r#"
+        @assert length(ARGS) > 0
+        hook_env = ARGS[1]
+        deps = join(ARGS[2:end], " ")
+
+        # We prepend @stdlib here so that we can load the package manager even
+        # though `get_env_patch` limits `JULIA_LOAD_PATH` to just the hook env.
+        pushfirst!(LOAD_PATH, "@stdlib")
+        using Pkg
+        popfirst!(LOAD_PATH)
+
+        # Instantiate the environment shipped with the hook repo. If we have
+        # additional dependencies we disable precompilation in this step to
+        # avoid double work.
+        precompile = isempty(deps) ? "1" : "0"
+        withenv("JULIA_PKG_PRECOMPILE_AUTO" => precompile) do
+            Pkg.instantiate()
+        end
+
+        # Add additional dependencies (with precompilation)
+        if !isempty(deps)
+            withenv("JULIA_PKG_PRECOMPILE_AUTO" => "1") do
+                Pkg.REPLMode.pkgstr("add " * deps)
+            end
+        end
+        "#
+
+fn copy_first(from: str, to: str, names: Vec<str>) -> bool needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    for n in names {
+        if !is_file(sub(from, n)) { continue }
+        try { std.sys.Fs.copy_file(sub(from, n), sub(to, n))? } catch { e => fail precommit.fault.io(e) }
+        return true
+    }
+    false
+}
+
+// ---- Python
+
+const VERSION_INFO: str = "import sys;print(\".\".join(str(p) for p in sys.version_info))"
+
+fn own_python(s: precommit.proc.Setup) -> str needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    let .Some(p) = s.which_of(["python3", "python"]) else { fail precommit.fault.fatal("FatalError", "`language: python` needs a `python3` in PATH") }
+    p
+}
+
+fn is_minor(name: str) -> bool {
+    if !name.starts_with("python3.") || name.len() < 9 { return false }
+    for i in 8..name.len() { let b = name.byte(i); if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// `python3.12`, for the `python3` in PATH.
+fn python_name(s: precommit.proc.Setup, mut memo: Memo, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let .Some(exe) = s.which_of(["python3", "python"]) else { return "default" }
+    let real = std.path.file_name(std.sys.Fs.resolve(exe) ?? exe.clone()) ?? ""
+    if is_minor(real) && s.which(real).is_some() { return real }
+    let parts = python_version(s, exe, mut memo, guard)?.split(".")
+    if parts.len() < 3 { return "default" }
+    for name in ["python${parts[0]}.${parts[1]}", "python${parts[0]}"] { if s.which(name).is_some() { return name.clone() } }
+    "default"
+}
+
+fn python_version(s: precommit.proc.Setup, exe: str, mut memo: Memo, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    if memo.pythons.lookup(exe) is .Some(v) { return v.clone() }
+    let d = s.long([exe.clone(), "-S", "-c", VERSION_INFO.clone()], "", guard)?.1
+    let v = version_text(exe, d)
+    memo.pythons.insert(exe.clone(), v.clone())
+    v
+}
+
+fn version_text(exe: str, d: precommit.proc.Done) -> str { if d.code == 0 { d.text().trim() } else { "<<error retrieving version from $exe>>" } }
+
+fn python_sick(s: precommit.proc.Setup, h: precommit.config.Hook, mut memo: Memo, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let dir = env_dir(h)
+    let cfg = sub(dir, "pyvenv.cfg")
+    if !precommit.store.exists(cfg) { return "pyvenv.cfg does not exist (old virtualenv?)" }
+    let want = ""
+    let base = ""
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read(cfg) ?? []).split("\n") {
+        let kv = line.split("=")
+        if kv.len() != 2 { continue }
+        match kv[0].trim() { "version_info" => want = kv[1].trim(), "base-executable" => base = kv[1].trim(), _ => {} }
+    }
+    if want == "" { return "created virtualenv's pyvenv.cfg is missing `version_info`" }
+    // Both are asked at once, and a base that was already asked is not asked again.
+    let exe = sub(dir, "bin/python")
+    let ask: Vec<Vec<str>> = [[exe.clone(), "-S", "-c", VERSION_INFO.clone()]]
+    if base != "" && !memo.pythons.contains(base) { ask.push([base.clone(), "-S", "-c", VERSION_INFO.clone()]) }
+    let (done, signal) = precommit.proc.run_each(ask, 2, s, "", true, guard)
+    if signal != 0 { fail precommit.fault.stopped(signal) }
+    let now = version_text(exe, done[0])
+    if done.len() > 1 { memo.pythons.insert(base.clone(), version_text(base, done[1])) }
+    if now != want { return "virtualenv python version did not match created version:\n- actual version: $now\n- expected version: $want\n" }
+    if base == "" { return "" }
+    let has = memo.pythons.get(base) ?? ""
+    if has != want { "base executable python version does not match created version:\n- base-executable version: $has\n- expected version: $want\n" } else { "" }
+}
+
+/// The interpreter that a `language_version` names.
+fn find_python(s: precommit.proc.Setup, version: str, mut memo: Memo, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    if version == "default" || version == "python" { return own_python(s)? }
+    let name = if version.starts_with("~/") { "${s.var("HOME")}${version[1..]}" } else if version.byte(0) >= '0' && version.byte(0) <= '9' { "python$version" } else { version.clone() }
+    if s.which(name) is .Some(p) { return p }
+    if name.starts_with("python") {
+        let own = own_python(s)?
+        let has = python_version(s, own, mut memo, guard)?
+        if has.starts_with("${name[6..]}.") { return own }
+    }
+    fail precommit.fault.unexpected("RuntimeError", "failed to find interpreter for python_spec=${precommit.value.repr(version)}")
+}
+
+fn python(s: precommit.proc.Setup, h: precommit.config.Hook, dir: str, mut memo: Memo, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let exe = find_python(s, h.language_version, mut memo, guard)?
+    let facts = s.must([exe.clone(), "-S", "-c", "$VERSION_INFO;print(getattr(sys,'_base_executable',None) or sys.executable);$WHEELS"], "/", guard)?.text().split("\n")
+    if quick_python(s, exe, facts, dir, guard)? { finish_python(s, h, facts, dir, mut memo, guard)?; return }
+    // `venv` is part of Python, but Debian ships it apart; `virtualenv` is what is left then.
+    let (made, d) = s.long([exe.clone(), "-m", "venv", dir.clone()], "/", guard)?
+    if d.code != 0 {
+        precommit.store.remove(dir)?
+        let (_, again) = s.long([exe.clone(), "-m", "virtualenv", dir.clone()], "/", guard)?
+        if again.code != 0 { fail precommit.proc.broken(made, d) }
+    }
+    finish_python(s, h, facts, dir, mut memo, guard)?
+}
+
+/// Prints where the pip and the setuptools that come with Python are, or empty lines. Distributions
+/// may keep them outside Python's own folder.
+const WHEELS: str = "import os,glob
+d=os.path.join(os.path.dirname(os.__file__),'ensurepip','_bundled')
+if not glob.glob(os.path.join(d,'pip-*.whl')):
+    import sysconfig
+    d=sysconfig.get_config_var('WHEEL_PKG_DIR') or '/usr/share/python-wheels'
+for n in ('pip','setuptools'): print((['']+sorted(glob.glob(os.path.join(d,n+'-*.whl'))))[-1])"
+
+const PIP: str = "import sys\nfrom pip._internal.cli.main import main\nif __name__ == '__main__':\n    sys.argv[0] = sys.argv[0].removesuffix('.exe')\n    sys.exit(main())\n"
+
+/// 11, for Python 3.11.
+fn minor(facts: Vec<str>) -> u64 {
+    let v = facts[0].split(".")
+    if v.len() < 2 { 0 } else { std.num.parse_u64(v[1]) ?? 0 }
+}
+
+/// An environment without the slow part of `venv`, which starts pip to install the pip that comes
+/// with Python. Its files are only unpacked here, and before 3.12 setuptools too. False when this
+/// Python has none.
+fn quick_python(s: precommit.proc.Setup, exe: str, facts: Vec<str>, dir: str, guard: precommit.proc.Guard) -> bool needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let v = facts[0].split(".")
+    if facts.len() < 3 || facts[2].len() == 0 || v.len() < 2 || v[0] != "3" { return false }
+    let wheels: Vec<str> = [facts[2].clone()]
+    if minor(facts) < 12 {
+        if facts.len() < 4 || facts[3].len() == 0 { return false }
+        wheels.push(facts[3].clone())
+    }
+    let (_, d) = s.long([exe.clone(), "-m", "venv", "--without-pip", dir.clone()], "/", guard)?
+    let site = sub(dir, "lib/python3.${v[1]}/site-packages")
+    if d.code != 0 || !precommit.store.exists(site) { precommit.store.remove(dir)?; return false }
+    try {
+        let made: Set<str> = Set.new()
+        for wheel in wheels {
+            let archive = zip.Archive.from_bytes(std.sys.Fs.read(wheel)?)?
+            for e in zip.Archive.entries(archive) {
+                if e.path.ends_with("/") || e.path.contains("..") { continue }
+                let to = sub(site, e.path)
+                let parent = std.path.parent(to)?
+                if made.insert(parent.clone()) { std.sys.Fs.make_dir_all(parent)? }
+                precommit.store.put(to, zip.Archive.bytes(archive, e.path, zip.Options.default())?)?
+                if e.path.ends_with(".dist-info/METADATA") && !e.path.contains("/_vendor/") { precommit.store.put(sub(parent, "INSTALLER"), std.bytes.of_str("pip\n"))? }
+            }
+        }
+        for name in ["pip", "pip3", "pip3.${v[1]}"] {
+            let path = sub(sub(dir, "bin"), name)
+            precommit.store.put(path, std.bytes.of_str("#!${sub(dir, "bin/python")}\n$PIP"))?
+            let _ = precommit.native.Native.chmod(std.bytes.of_str("$path\0"), 0o755)
+        }
+        true
+    } catch { _ => { precommit.store.remove(dir)?; false } }
+}
+
+fn finish_python(s: precommit.proc.Setup, h: precommit.config.Hook, facts: Vec<str>, dir: str, mut memo: Memo, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let cfg = sub(dir, "pyvenv.cfg")
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(cfg) ?? [])
+    if !text.contains("version_info") && facts.len() >= 2 {
+        precommit.store.write(cfg, "$text${if text.ends_with("\n") { "" } else { "\n" }}version_info = ${facts[0]}\nbase-executable = ${facts[1]}\n")?
+    }
+    let e = patched(s, h, mut memo, guard)?
+    // The pip of older versions would run `setup.py install`, which a `setup.cfg` can send anywhere.
+    if minor(facts) < 12 && e.get("PIP_USE_PEP517").is_none() { e.set("PIP_USE_PEP517", "1") }
+    let _ = e.must(precommit.words.both(["python", "-mpip", "install", "."], h.dependencies), h.prefix, guard)?
+}
+
+// ---- Dart, .NET, Go
+
+fn dart_package(s: precommit.proc.Setup, dir: str, cache: str, bin: str, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let e = s.clone()
+    e.set("PUB_CACHE", cache)
+    let spec = try { precommit.value.parse(std.sys.Fs.read_text(sub(dir, "pubspec.yaml"))?)? } catch { _ => fail precommit.fault.unexpected("FileNotFoundError", "cannot read ${sub(dir, "pubspec.yaml")}") }
+    let _ = e.must(["dart", "pub", "get"], dir, guard)?
+    let names: Vec<str> = []
+    match spec.at("executables") {
+        .Some(.Map(pairs)) => for p in pairs { names.push(p.key.plain()) }
+        .Some(.List(items)) => for i in items { names.push(i.plain()) }
+        _ => fail precommit.fault.unexpected("KeyError", "'executables'")
+    }
+    for n in names { let _ = e.must(["dart", "compile", "exe", "--output", sub(bin, n), sub(dir, "bin/$n.dart")], dir, guard)? }
+}
+
+/// The first folder below `dir` that has a file called `name`.
+fn find_below(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if is_file(sub(dir, name)) { return .Some(dir.clone()) }
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.kind is .Dir && find_below(sub(dir, e.name), name) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+fn dart(s: precommit.proc.Setup, h: precommit.config.Hook, dir: str, mut memo: Memo, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let bin = sub(dir, "bin")
+    precommit.store.folder(bin)?
+    dart_package(s, h.prefix, memo.temp()?, bin, guard)?
+    for d in h.dependencies {
+        let tmp = memo.temp()?
+        let cut = d.find(":") ?? d.len()
+        let cmd: Vec<str> = ["dart", "pub", "cache", "add", d[0..cut].clone()]
+        if cut + 1 < d.len() { cmd.push("--version"); cmd.push(d[cut + 1..].clone()) }
+        let e = s.clone()
+        e.set("PUB_CACHE", tmp)
+        let _ = e.must(cmd, h.prefix, guard)?
+        let .Some(root) = find_below(tmp, "pubspec.yaml") else { fail wrong("could not find pubspec.yaml for $d") }
+        let pkg = sub(memo.temp()?, "pkg")
+        let _ = s.must(["cp", "-R", root, pkg.clone()], "", guard)?
+        dart_package(s, pkg, tmp, bin, guard)?
+    }
+}
+
+const NUGET: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><configuration>  <packageSources>    <clear />  </packageSources></configuration>"
+
+/// The tool's id, from the `.nuspec` inside a package.
+fn nuget_id(path: str) -> str needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    let text = ""
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        let archive = zip.Archive.from_bytes(bytes)?
+        for e in zip.Archive.entries(archive) {
+            if e.path.ends_with(".nuspec") { text = std.text.from_utf8_lossy(zip.Archive.bytes(archive, e.path, zip.Options.default())?) }
+        }
+    } catch { _ => fail precommit.fault.unexpected("BadZipFile", "cannot read $path") }
+    if !text.contains("xmlns=") { fail wrong("could not parse namespace from nuspec") }
+    let .Some(from) = precommit.words.index(text, "<id>") else { fail wrong("expected to find an \"id\" element") }
+    let rest = text[from + 4..].clone()
+    let id = rest[0..(rest.find("<") ?? 0)].clone()
+    if id.len() == 0 { fail wrong("\"id\" element missing tool name") }
+    id
+}
+
+fn dotnet(s: precommit.proc.Setup, h: precommit.config.Hook, dir: str, mut memo: Memo, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let build = sub(h.prefix, "pre-commit-build")
+    let _ = s.must(["dotnet", "pack", "--configuration", "Release", "--property", "PackageOutputPath=$build"], h.prefix, guard)?
+    let packages = ending(build, ".nupkg")
+    if packages.len() == 0 { fail wrong("could not find any build outputs to install") }
+    for p in packages {
+        let id = nuget_id(sub(build, p))?
+        let cfg = sub(memo.temp()?, "nuget.config")
+        precommit.store.write(cfg, NUGET)?
+        let _ = s.must(["dotnet", "tool", "install", "--configfile", cfg.clone(), "--tool-path", sub(dir, "bin"), "--add-source", build.clone(), id.clone()], h.prefix, guard)?
+    }
+}
+
+fn go(s: precommit.proc.Setup, h: precommit.config.Hook, dir: str, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let e = precommit.store.without_git(s)
+    e.set("GOPATH", dir)
+    e.unset("GOBIN")
+    if h.language_version != "system" {
+        precommit.fetch.go(s, dir, h.language_version, guard)?
+        e.set("GOTOOLCHAIN", "local")
+        e.set("GOROOT", sub(dir, ".go"))
+        e.path_first([sub(dir, ".go/bin")])
+    }
+    let _ = e.must(["go", "install", "./..."], h.prefix, guard)?
+    for d in h.dependencies { let _ = e.must(["go", "install", d.clone()], h.prefix, guard)? }
+    precommit.store.remove(sub(dir, "pkg"))?
+}
+
+// ---- Ruby and Rust
+
+fn ruby(s: precommit.proc.Setup, h: precommit.config.Hook, dir: str, mut memo: Memo, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let at = h.prefix.clone()
+    let version = h.language_version.clone()
+    let e = patched(s, h, mut memo, guard)?
+    if version != "system" {
+        precommit.fetch.unpack(s, precommit.vendor.RBENV, at, guard)?
+        try { std.sys.Fs.rename(sub(at, "rbenv"), dir)? } catch { x => fail precommit.fault.io(x) }
+        if version != "default" {
+            precommit.fetch.unpack(s, precommit.vendor.RUBY_DOWNLOAD, sub(dir, "plugins"), guard)?
+            precommit.fetch.unpack(s, precommit.vendor.RUBY_BUILD, sub(dir, "plugins"), guard)?
+        }
+        // Makes rbenv's folders.
+        let _ = e.must(["rbenv", "init", "-"], at, guard)?
+        if version != "default" {
+            // Without a ready-made download, build it.
+            if e.long(["rbenv", "download", version.clone()], at, guard)?.1.code != 0 { let _ = e.must(["rbenv", "install", version.clone()], at, guard)? }
+        }
+        let _ = e.must(["rbenv", "rehash"], at, guard)?
+    }
+    let _ = e.must(precommit.words.both(["gem", "build"], ending(at, ".gemspec")), at, guard)?
+    let gems = sub(dir, "gems")
+    let cmd: Vec<str> = ["gem", "install", "--no-document", "--no-format-executable", "--no-user-install", "--install-dir", gems.clone(), "--bindir", sub(gems, "bin")]
+    let _ = e.must(precommit.words.both(precommit.words.both(cmd, ending(at, ".gem")), h.dependencies), at, guard)?
+}
+
+fn toolchain(version: str) -> str { if version == "default" { "stable" } else { version.clone() } }
+
+fn rust(s: precommit.proc.Setup, h: precommit.config.Hook, dir: str, mut memo: Memo, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let e = patched(s, h, mut memo, guard)?
+    if h.language_version == "system" { return cargo(e, h, dir, guard)? }
+    let r = e.clone()
+    let home = memo.temp()?
+    r.set("CARGO_HOME", dir)
+    r.set("RUSTUP_HOME", home)
+    if r.which("rustup").is_none() {
+        let init = sub(home, "rustup-init")
+        precommit.fetch.download(s, "https://sh.rustup.rs", init, guard)?
+        let _ = precommit.native.Native.chmod(std.bytes.of_str("$init\0"), 0o755)
+        let _ = r.must([init, "-y", "--quiet", "--no-modify-path", "--default-toolchain", "none"], "", guard)?
+    }
+    let _ = r.must(["rustup", "toolchain", "install", "--no-self-update", toolchain(h.language_version)], "", guard)?
+    e.set("RUSTUP_HOME", memo.temp()?)
+    cargo(e, h, dir, guard)?
+}
+
+fn cargo(e: precommit.proc.Setup, h: precommit.config.Hook, dir: str, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let add: Vec<str> = []
+    let packages: Vec<Vec<str>> = [["--path", "."]]
+    for d in h.dependencies {
+        let name = if d.starts_with("cli:") { d[4..].clone() } else { d.clone() }
+        let cut = name.find(":") ?? name.len()
+        let version = if cut < name.len() { name[cut + 1..].clone() } else { "" }
+        if d.starts_with("cli:") { packages.push(if version.len() > 0 { [name[0..cut].clone(), "--version", version] } else { [name[0..cut].clone()] }) }
+        else { add.push("${name[0..cut]}@${if version.len() > 0 { version } else { "*" }}") }
+    }
+    if add.len() > 0 { let _ = e.must(precommit.words.both(["cargo", "add"], add), h.prefix, guard)? }
+    for p in packages { let _ = e.must(precommit.words.both(["cargo", "install", "--bins", "--root", dir.clone()], p), h.prefix, guard)? }
+}
+
+// ---- R
+
+const R_OPTIONS: str = "options(\n    install.packages.compile.from.source = \"never\",\n    pkgType = \"binary\"\n)\n"
+
+const R_INSTALL: str = r#"options(
+    repos = c(CRAN = "https://cran.rstudio.com"),
+    renv.consent = TRUE
+)
+source("renv/activate.R")
+renv::restore()
+activate_statement <- paste0(
+  'suppressWarnings({',
+  'old <- setwd("', getwd(), '"); ',
+  'source("renv/activate.R"); ',
+  'setwd(old); ',
+  'renv::load("', getwd(), '");})'
+)
+writeLines(activate_statement, 'activate.R')
+is_package <- tryCatch(
+  {
+      path_desc <- file.path(prefix_dir, 'DESCRIPTION')
+      suppressWarnings(desc <- read.dcf(path_desc))
+      "Package" %in% colnames(desc)
+  },
+  error = function(...) FALSE
+)
+if (is_package) {
+    renv::install(prefix_dir)
+}
+"#
+
+fn r_flags() -> Vec<str> { ["--no-save", "--no-restore", "--no-site-file", "--no-environ"] }
+
+/// Runs R code and answers what it printed.
+fn r_run(s: precommit.proc.Setup, h: precommit.config.Hook, code: str, args: Vec<str>, cwd: str, vanilla: bool, mut memo: Memo, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let e = patched(s, h, mut memo, guard)?
+        let file = sub(memo.temp()?, "script.R")
+        precommit.store.write(file, "$R_OPTIONS\n$code")?
+        let exe = if e.get("R_HOME") is .Some(home) { sub(home, "bin/Rscript") } else { "Rscript" }
+        let cmd = precommit.words.both([exe], if vanilla { ["--vanilla"] } else { r_flags() })
+        cmd.push(file)
+        let out = e.must(precommit.words.both(cmd, args), cwd, guard)?.text()
+        while out.ends_with("\n") { out = out[0..out.len() - 1].clone() }
+        out
+}
+
+fn r_install(s: precommit.proc.Setup, h: precommit.config.Hook, dir: str, mut memo: Memo, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    needs_default("r", h.language_version)?
+    precommit.store.folder(dir)?
+    try { std.sys.Fs.copy_file(sub(h.prefix, "renv.lock"), sub(dir, "renv.lock"))? } catch { e => fail precommit.fault.io(e) }
+    let _ = s.must(["cp", "-R", sub(h.prefix, "renv"), sub(dir, "renv")], "", guard)?
+    let _ = r_run(s, h, "prefix_dir <- ${precommit.value.repr(h.prefix)}\n$R_INSTALL", [], dir, true, mut memo, guard)?
+    let _ = r_run(s, h, "renv::settings$$r.version(as.character(getRversion()))", [], dir, false, mut memo, guard)?
+    if h.dependencies.len() > 0 { let _ = r_run(s, h, "renv::install(commandArgs(trailingOnly = TRUE))", h.dependencies, dir, false, mut memo, guard)? }
+}
+
+// ---- Docker
+
+/// The container we run in ourselves, if any.
+fn container() -> str needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/1/mountinfo") ?? [])
+    for line in text.split("\n") {
+        let .Some(end) = precommit.words.index(line, "/hostname") else { continue }
+        let head = line[0..end].clone()
+        if head.ends_with("/userdata") { head = head[0..head.len() - 9].clone() }
+        if head.len() < 65 { continue }
+        let id = head[head.len() - 64..].clone()
+        let before = head[0..head.len() - 65].clone()
+        if (before.ends_with("/containers") || before.ends_with("/containers/overlay-containers")) && !id.contains("/") { return id }
+    }
+    ""
+}
+
+/// The folder as the docker server sees it.
+fn docker_path(s: precommit.proc.Setup, path: str, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let id = container()
+    if id.len() == 0 { return path.clone() }
+    let d = s.long(["docker", "inspect", id], "", guard)?.1
+    if d.code != 0 { return path.clone() }
+    try {
+        let all = std.json.decode<std.json.Value>(d.text())?
+        let mounts = std.json.Value.get(std.json.Value.at(all, 0)?, "Mounts")?
+        for m in precommit.fetch.items_of(mounts) {
+            let from = std.json.Value.get(m, "Source")?
+            let to = std.json.Value.get(m, "Destination")?
+            if from is .Str { value: source } && to is .Str { value: target } {
+                if path == target || path.starts_with(if target == "/" { "/" } else { "$target/" }) { return path.replace(target, source) }
+            }
+        }
+    } catch { _ => {} }
+    path.clone()
+}
+
+fn docker_tag(h: precommit.config.Hook) -> str {
+    let sum = std.crypto.md5(std.bytes.of_str(std.path.file_name(h.prefix) ?? ""))
+    let out = "pre-commit-"
+    for b in sum { out.push(precommit.dump.hex(b.to_u32(), 2).lower()) }
+    out
+}
+
+fn docker_build(s: precommit.proc.Setup, h: precommit.config.Hook, pull: bool, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let cmd: Vec<str> = ["docker", "build", "--tag", docker_tag(h), "--label", "PRE_COMMIT"]
+    if pull { cmd.push("--pull") }
+    cmd.push(".")
+    let _ = s.must(cmd, h.prefix, guard)?
+}
+
+fn rootless(s: precommit.proc.Setup, guard: precommit.proc.Guard) -> bool needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let d = s.must(["docker", "system", "info", "--format", "{{ json . }}"], "", guard)?
+    try {
+        let info = std.json.decode<std.json.Value>(d.text())?
+        let options = std.json.Value.get(info, "SecurityOptions") ?? std.json.Value.Null
+        for i in precommit.fetch.items_of(options) { if i is .Str { value } && value == "name=rootless" { return true } }
+        std.json.Value.get(std.json.Value.get(std.json.Value.get(info, "host")?, "security")?, "rootless")? is .Bool { value: true }
+    } catch { _ => false }
+}
+
+fn docker_run(s: precommit.proc.Setup, cwd: str, mut memo: Memo, guard: precommit.proc.Guard) -> Vec<str> needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let out: Vec<str> = ["docker", "run", "--rm"]
+    if s.color { out.push("--tty") }
+    if memo.rootless.is_none() { memo.rootless = .Some(rootless(s, guard)?) }
+    if !(memo.rootless ?? false) {
+        out.push("-u")
+        out.push("${precommit.native.Native.getuid()}:${precommit.native.Native.getgid()}")
+    }
+    for a in ["-v", "${docker_path(s, cwd, guard)?}:/src:rw,Z", "--workdir", "/src"] { out.push(a.clone()) }
+    out
+}
+
+// ---- Commands
+
+/// The command of a hook, without file names.
+pub fn command(x: precommit.store.Shop, s: precommit.proc.Setup, h: precommit.config.Hook, mut memo: Memo, guard: precommit.proc.Guard) -> Vec<str> needs { precommit.native.World } fails { precommit.fault.Failure } {
+    if h.language == "docker" { docker_build(s, h, false, guard)? }
+    let cmd = try { precommit.words.split(h.entry)? } catch { precommit.words.Unbalanced { why } => fail precommit.fault.unexpected("ValueError", why) }
+    if h.language != "r" && cmd.len() >= 2 && cmd[0] == "pre-commit" && cmd[1] == "hazmat" { cmd[0] = x.program.clone() }
+    let local = h.src == "local"
+    if h.language == "r" {
+        if cmd.len() == 0 || cmd[0] != "Rscript" { fail precommit.fault.unexpected("ValueError", "entry must start with `Rscript`.") }
+        if cmd.len() < 2 { fail precommit.fault.unexpected("IndexError", "list index out of range") }
+        if cmd[1] == "-e" { if cmd.len() > 3 { fail precommit.fault.unexpected("ValueError", "You can supply at most one expression.") } }
+        else if cmd.len() > 2 { fail precommit.fault.unexpected("ValueError", "The only valid syntax is `Rscript -e {expr}`or `Rscript path/to/hook/script`") }
+        else if !local { cmd[1] = under(h.prefix, cmd[1]) }
+        return precommit.words.both(precommit.words.both(precommit.words.both(["Rscript"], r_flags()), cmd.slice(1, cmd.len())), h.args)
+    }
+    cmd = precommit.words.both(cmd, h.args)
+    if cmd.len() == 0 { fail precommit.fault.unexpected("IndexError", "tuple index out of range") }
+    match h.language {
+        "unsupported_script" => { cmd[0] = under(h.prefix, cmd[0]); cmd }
+        "julia" => { if !local { cmd[0] = under(h.prefix, cmd[0]) }; precommit.words.both(["julia", "--startup-file=no"], cmd) }
+        "docker_image" => precommit.words.both(docker_run(s, x.cwd, mut memo, guard)?, cmd)
+        "docker" => precommit.words.both(precommit.words.both(docker_run(s, x.cwd, mut memo, guard)?, ["--entrypoint", cmd[0].clone(), docker_tag(h)]), cmd.slice(1, cmd.len()))
+        _ => cmd
+    }
+}
+
+fn under(dir: str, path: str) -> str { std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(dir, path) }) }
+
+test "the note about packages" {
+    assert state([]) == "{\"additional_dependencies\": []}"
+    assert state(["a==1", "é\"😀"]) == "{\"additional_dependencies\": [\"a==1\", \"\\u00e9\\\"\\ud83d\\ude00\"]}"
+    assert same_packages(state(["a", "b"]), ["a", "b"]) && !same_packages(state(["a"]), [])
+}
+
+test "python names" { assert is_minor("python3.12") && !is_minor("python3") && !is_minor("python3.x") }
+

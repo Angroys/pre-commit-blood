@@ -1,0 +1,63 @@
+/// The few system calls that the standard library has no name for, and what the program needs.
+namespace precommit.native
+
+pub extern service Native {
+    fn chdir(@ptr path: [u8]) -> i32 = "chdir"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod"
+    fn access(@ptr path: [u8], mode: i32) -> i32 = "access"
+    fn getuid() -> u32 = "getuid"
+    fn getgid() -> u32 = "getgid"
+    fn close(fd: i32) -> i32 = "close"
+    fn open(@ptr path: [u8], flags: i32) -> i32 = "open"
+    fn read(fd: i32, @ptr mut to: [u8], len: u64) -> i64 = "read"
+    fn openpt(flags: i32) -> i32 = "posix_openpt"
+    fn grantpt(fd: i32) -> i32 = "grantpt"
+    fn unlockpt(fd: i32) -> i32 = "unlockpt"
+    fn ptsname(fd: i32, @ptr mut to: [u8], len: u64) -> i32 = "ptsname_r"
+    fn sigmask(how: i32, set: std.sys.SigSet, mut old: std.sys.SigSet) -> i32 = "pthread_sigmask"
+    fn tcgetattr(fd: i32, mut mode: std.sys.TtyMode) -> i32 = "tcgetattr"
+    fn tcsetattr(fd: i32, action: i32, mode: std.sys.TtyMode) -> i32 = "tcsetattr"
+}
+
+/// Everything that a command may touch.
+pub bundle World = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.os.Libc, Native }
+
+pub fn enter(dir: str) -> bool needs { Native } { Native.chdir(std.bytes.of_str("$dir\0")) == 0 }
+
+/// Holds back HUP, INT, QUIT and TERM from now on, so that more of them can't end us on the way out.
+pub fn hold_signals() needs { Native } {
+    let set = std.sys.SigSet { words: [0; 16] }
+    set.words[0] = 1 | 2 | 4 | (1 << 14)
+    let old = std.sys.SigSet { words: [0; 16] }
+    let _ = Native.sigmask(std.sys.SIG_BLOCK, set, mut old)
+}
+
+pub fn writable(path: str) -> bool needs { Native } { Native.access(std.bytes.of_str("$path\0"), 2) == 0 }
+
+/// The end of a pseudo-terminal that we read, and the path of the other end.
+pub struct Terminal { pub fd: i32, pub path: str, pub other: i32 }
+
+/// Opens a pseudo-terminal that leaves `\n` alone. `.None` when the system has none left.
+pub fn terminal() -> Option<Terminal> needs { Native, std.os.Libc } {
+    let mac = std.os.target() is .MacOs
+    let fd = Native.openpt(2 | (if mac { 0x20000 } else { 0x100 }))
+    if fd < 0 { return .None }
+    let name: Vec<u8> = Vec.filled(256, 0)
+    let ready = try { let _ = std.os.Libc.fcntl(fd, 2, 1)?; true } catch { _ => false }
+    if !ready || Native.grantpt(fd) != 0 || Native.unlockpt(fd) != 0 || Native.ptsname(fd, mut name, 256) != 0 {
+        let _ = Native.close(fd)
+        return .None
+    }
+    let end: u64 = 0
+    while end < name.len() && name[end] != 0 { end += 1 }
+    let path = std.text.from_utf8_lossy(name[0..end])
+    let other = Native.open(std.bytes.of_str("$path\0"), 2 | (if mac { 0x20000 | 0x1000000 } else { 0x100 | 0x80000 }))
+    if other < 0 { let _ = Native.close(fd); return .None }
+    let mode = std.sys.TtyMode { words: [0; 9] }
+    if Native.tcgetattr(other, mut mode) == 0 {
+        // Terminals normally turn `\n` into `\r\n`: OPOST and ONLCR.
+        if mac { mode.words[1] = mode.words[1] & ~3 } else { mode.words[0] = mode.words[0] & ~(5 << 32) }
+        let _ = Native.tcsetattr(other, 0, mode)
+    }
+    .Some(Terminal { fd, path, other })
+}

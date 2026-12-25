@@ -1,0 +1,290 @@
+/// Hides unstaged changes while hooks run, and puts them back.
+///
+/// The changes live in a patch file outside the repository. It is written, synced and tested before
+/// any file in the working tree changes, and it is never deleted. A marker in the git directory
+/// names the patch for as long as the changes are away, so that a later run can tell when an
+/// earlier one was killed, and says how to get them back.
+namespace precommit.stash
+
+const MARKER: str = "pre-commit-blood-stash"
+
+/// What a note next to a patch ends with while its changes are away; `clean` looks for it.
+pub const HELD: str = ".held"
+
+pub struct Stash {
+    /// The patch, or empty when nothing was hidden.
+    patch: str
+    marker: str
+    /// Files added with `git add --intent-to-add`.
+    intended: Vec<str>
+    env: precommit.proc.Setup
+}
+
+/// Nothing was hidden, and `why` says so to the user.
+pub struct Refused { pub why: str }
+
+fn message(d: precommit.proc.Done) -> str {
+    std.text.from_utf8_lossy(precommit.proc.trimmed(if d.err.len() > 0 { d.err } else { d.out }))
+}
+
+/// Runs git once per chunk of file names; the first failure ends it.
+fn on_files(s: precommit.proc.Setup, args: Vec<str>, files: Vec<str>) -> precommit.proc.Done needs { precommit.native.World } {
+    let cmd: Vec<str> = ["git"]
+    for a in args { cmd.push(a.clone()) }
+    let last = precommit.proc.Done { code: 0, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+    if files.len() == 0 { return last }
+    let parts = precommit.proc.partition(cmd, files, 1, precommit.proc.room(s.env)) ?? []
+    if parts.len() == 0 { last.code = 1; last.err.push_str("a file name is too long"); return last }
+    for argv in parts {
+        last = precommit.proc.capture(argv, s.env, .Capture)
+        if last.code != 0 { return last }
+    }
+    last
+}
+
+/// Makes the working tree equal to the index. Only files that git shows as changed are touched:
+/// `git checkout -- .` would also overwrite files marked `assume-unchanged` or `skip-worktree`,
+/// whose edits no patch contains.
+fn checkout(s: precommit.proc.Setup) -> precommit.proc.Done needs { precommit.native.World } {
+    let changed = s.git(["diff", "--name-only", "--no-ext-diff", "--ignore-submodules", "-z"])
+    if changed.code != 0 { return changed }
+    on_files(s, ["--literal-pathspecs", "-c", "submodule.recurse=0", "checkout", "--"], precommit.proc.names(changed.out))
+}
+
+fn apply(s: precommit.proc.Setup, patch: str, extra: Vec<str>) -> precommit.proc.Done needs { precommit.native.World } {
+    let args: Vec<str> = ["apply", "--whitespace=nowarn"]
+    for e in extra { args.push(e.clone()) }
+    args.push(patch.clone())
+    let first = s.git(args)
+    if first.code == 0 { return first }
+    let again: Vec<str> = ["-c", "core.autocrlf=false"]
+    for a in args { again.push(a.clone()) }
+    let second = s.git(again)
+    if second.code == 0 { second } else { first }
+}
+
+fn remove(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn sync(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let bad: Option<std.sys.IoError> = .None
+    try { std.sys.Fs.sync(fd, .Ordered)? } catch { e => { bad = .Some(e) } }
+    std.sys.Fs.close_quiet(move fd)
+    if bad is .Some(e) { fail e }
+}
+
+/// The patch that an unfinished run left, if there is one: its path and the process that made it.
+pub fn left_over(git_dir: str) -> Option<(str, u64)> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(std.path.join(git_dir, MARKER))? } catch { _ => return .None }
+    let lines = text.lines()
+    let pid = if lines.len() > 1 { std.num.parse_u64(lines[1]) ?? 0 } else { 0 }
+    .Some((if lines.len() > 0 { lines[0].clone() } else { "" }, pid))
+}
+
+fn running(pid: u64) -> bool needs { precommit.native.World } {
+    if pid == 0 { return false }
+    try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { code } => code == std.os.EPERM }
+}
+
+/// The parts of a patch, one per file. Lines of a file's content never start with `diff --git`.
+fn parts_of(patch: [u8]) -> Vec<std.bytes.Bytes> {
+    let head = "diff --git "
+    let out: Vec<std.bytes.Bytes> = []
+    let from: u64 = 0
+    let line: u64 = 0
+    while line < patch.len() {
+        if line > from && patch.len() - line >= head.len() && std.slice.eq(patch[line..line + head.len()], std.bytes.of_str(head)) {
+            out.push(std.bytes.Bytes.from_vec(std.slice.to_vec(patch[from..line])))
+            from = line
+        }
+        while line < patch.len() && patch[line] != '\n' { line += 1 }
+        line += 1
+    }
+    if from < patch.len() { out.push(std.bytes.Bytes.from_vec(std.slice.to_vec(patch[from..]))) }
+    out
+}
+
+fn holds(parts: Vec<std.bytes.Bytes>, part: [u8]) -> bool {
+    for p in parts { if std.slice.eq(p.view_of(), part) { return true } }
+    false
+}
+
+fn failed(why: str) -> precommit.proc.Done {
+    let err = std.bytes.Bytes.new()
+    err.push_str(why)
+    precommit.proc.Done { code: 1, out: std.bytes.Bytes.new(), err }
+}
+
+/// Puts back what is missing from the working tree when git stopped halfway: files that already
+/// have their changes stay as they are.
+fn complete(s: precommit.proc.Setup, patch: str) -> precommit.proc.Done needs { precommit.native.World } {
+    let all = try { parts_of(std.sys.Fs.read(patch)?) } catch { e => return failed("$e") }
+    let tree = s.git(["write-tree"])
+    if tree.code != 0 { return tree }
+    let diff: Vec<str> = ["--literal-pathspecs", "diff-index", "--ignore-submodules", "--binary", "--no-color", "--no-ext-diff", tree.text().trim(), "--"]
+    // git takes a file away before it writes the new one, so one may be gone that nobody deleted.
+    let gone = s.git(["diff", "--name-only", "--no-ext-diff", "--ignore-submodules", "--diff-filter=D", "-z"])
+    for name in precommit.proc.names(gone.out) {
+        let one = diff.clone()
+        one.push(name.clone())
+        if holds(all, s.git(one).out) { continue }
+        let done = on_files(s, ["--literal-pathspecs", "checkout", "--"], [name.clone()])
+        if done.code != 0 { return done }
+    }
+    let now = s.git(diff)
+    if now.code != 0 { return now }
+    let present = parts_of(now.out)
+    let text = std.bytes.Bytes.new()
+    for p in all { if !holds(present, p) { text.push_bytes(p) } }
+    if text.len() == 0 { return precommit.proc.Done { code: 0, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() } }
+    let rest = "$patch.rest"
+    try {
+        std.sys.Fs.write(rest, [])?
+        std.sys.Fs.write(rest, text.into_vec())?
+    } catch { e => return failed("$e") }
+    apply(s, rest, [])
+}
+
+/// Applies the patch of a run that was killed. Answers what happened, and whether it worked.
+pub fn recover(s: precommit.proc.Setup, git_dir: str) -> (bool, str) needs { precommit.native.World } {
+    let .Some(left) = left_over(git_dir) else { return (true, "Nothing to restore.") }
+    if running(left.1) { return (false, "Process ${left.1} is still using ${left.0}.") }
+    let done = complete(s, left.0)
+    if done.code != 0 {
+        return (false, "Could not apply ${left.0}:\n${message(done)}\nCompare it with `git diff`. When your changes are back, delete ${std.path.join(git_dir, MARKER)}")
+    }
+    remove(std.path.join(git_dir, MARKER))
+    remove("${left.0}$HELD")
+    (true, "Restored changes from ${left.0}.")
+}
+
+/// Hides unstaged changes. On failure the working tree is as it was.
+pub fn hide(s: precommit.proc.Setup, dir: str, git_dir: str, nested: bool) -> Stash needs { precommit.native.World } fails { Refused } {
+    let marker = std.path.join(git_dir, MARKER)
+    let held = left_over(git_dir)
+    // A hook that starts us again runs inside the outer run's stash.
+    if held is .Some(left) && !nested {
+        if running(left.1) { fail Refused { why: "Another pre-commit-blood (process ${left.1}) is running here and holds your unstaged changes." } }
+        fail Refused { why: "An earlier run was killed before it restored your unstaged changes.\nThey are in ${left.0}\nRun `pre-commit-blood restore` to get them back." }
+    }
+    let stash = Stash { patch: "", marker: "", intended: [], env: s.clone() }
+    let intended = s.git(["diff", "--no-ext-diff", "--ignore-submodules", "--diff-filter=A", "--name-only", "-z"])
+    if intended.code != 0 { fail Refused { why: message(intended) } }
+    stash.intended = precommit.proc.names(intended.out)
+    if stash.intended.len() > 0 {
+        s.warn("Unstaged intent-to-add files detected.")
+        let done = on_files(s, ["--literal-pathspecs", "rm", "--cached", "--quiet", "--"], stash.intended)
+        if done.code != 0 { stash.put_back_intended(); fail Refused { why: message(done) } }
+    }
+    try { stash.save(s, dir, marker, held.is_some())? } catch {
+        Refused { why } => { stash.put_back_intended(); fail Refused { why } }
+    }
+    if stash.patch.len() > 0 {
+        let done = checkout(s)
+        if done.code != 0 {
+            let why = "git could not clear the unstaged changes:\n${message(done)}"
+            let undone = complete(s, stash.patch)
+            if undone.code != 0 { stash.lost(undone) }
+            else { stash.release() }
+            stash.put_back_intended()
+            fail Refused { why }
+        }
+    }
+    stash
+}
+
+/// Writes and tests the patch and then the marker. Sets `patch` only when all of it worked.
+fn Stash.save(mut st: Stash, s: precommit.proc.Setup, dir: str, marker: str, nested: bool) needs { precommit.native.World } fails { Refused } {
+    let tree = s.git(["write-tree"])
+    if tree.code != 0 { fail Refused { why: message(tree) } }
+    let patch = std.path.join(dir, "patch${std.sys.Clock.wall().ns / 1_000_000_000}-${std.sys.Process.pid()}")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        // Created first, so that only the user can read it.
+        std.sys.Fs.write(patch, [])?
+    } catch { e => {
+        // Nothing to hide needs no patch either.
+        if s.git(["diff-index", "--ignore-submodules", "--quiet", "--no-ext-diff", tree.text().trim(), "--"]).code == 0 { return }
+        fail Refused { why: "Cannot write a patch: $e" }
+    } }
+    let argv: Vec<str> = ["git", "diff-index", "--ignore-submodules", "--binary", "--exit-code", "--no-color", "--no-ext-diff", tree.text().trim(), "--"]
+    let diff = precommit.proc.capture(argv, s.env, .File { path: patch.clone() })
+    let size = try { std.sys.Fs.stat(patch)?.len } catch { std.sys.IoError { .. } => 0 }
+    if diff.code == 0 || (diff.code == 1 && size == 0) { remove(patch); return }
+    if diff.code != 1 {
+        remove(patch)
+        fail Refused { why: "pre-commit failed to diff -- perhaps due to permissions?\n\n${message(diff)}" }
+    }
+    try { sync(patch)? } catch { e => { remove(patch); fail Refused { why: "Cannot write a patch: $e" } } }
+    // The index is what the patch will have to apply to, so this finds a bad patch while the
+    // changes are still in place.
+    let check = apply(s, patch, ["--check", "--cached"])
+    if check.code != 0 {
+        remove(patch)
+        fail Refused { why: "git made a patch of the unstaged changes that it can't apply again, so nothing was touched:\n${message(check)}\nStage or stash the changes yourself, then try again." }
+    }
+    if !nested {
+        try {
+            let fd = std.sys.Fs.open(marker, .CreateNew)?
+            let bad: Option<std.sys.IoError> = .None
+            try { std.sys.Fs.write_all(fd, std.bytes.of_str("$patch\n${std.sys.Process.pid()}\n"))? } catch { e => { bad = .Some(e) } }
+            std.sys.Fs.close_quiet(move fd)
+            if bad is .Some(e) { remove(marker); fail e }
+        } catch { std.sys.IoError { kind, .. } => {
+            remove(patch)
+            fail Refused { why: if kind is .Exists { "Another pre-commit-blood started here at the same time." } else { "Cannot write $marker: ${kind.message()}" } }
+        } }
+        st.marker = marker.clone()
+        std.sys.Fs.write("$patch$HELD", std.bytes.of_str(std.path.parent(marker) ?? "")) ?? ()
+    }
+    st.patch = patch.clone()
+    s.warn("Unstaged files detected.")
+    s.info("Stashing unstaged files to $patch.")
+}
+
+fn Stash.put_back_intended(st: Stash) needs { precommit.native.World } {
+    if st.intended.len() == 0 { return }
+    let done = on_files(st.env, ["--literal-pathspecs", "add", "--force", "--intent-to-add", "--"], st.intended)
+    if done.code != 0 { st.env.error("Could not mark files as intent-to-add again: ${message(done)}") }
+}
+
+/// Puts the changes back. When hooks changed the same lines, the hooks' changes are dropped.
+pub fn Stash.restore(st: Stash) -> bool needs { precommit.native.World } {
+    let s = st.env.clone()
+    let ok = true
+    if st.patch.len() > 0 {
+        let done = apply(s, st.patch, [])
+        if done.code != 0 {
+            s.warn("Stashed changes conflicted with hook auto-fixes... Rolling back fixes...")
+            done = checkout(s)
+            done = if done.code == 0 { apply(s, st.patch, []) } else { complete(s, st.patch) }
+        }
+        if done.code == 0 {
+            s.info("Restored changes from ${st.patch}.")
+            st.release()
+        } else {
+            ok = false
+            st.lost(done)
+        }
+    }
+    st.put_back_intended()
+    ok
+}
+
+fn Stash.release(st: Stash) needs { std.sys.Fs } {
+    if st.marker.len() == 0 { return }
+    remove(st.marker)
+    remove("${st.patch}$HELD")
+}
+
+fn Stash.lost(st: Stash, done: precommit.proc.Done) needs { std.sys.Stdio } {
+    st.env.error("Could not restore your unstaged changes:\n${message(done)}\nThey are safe in ${st.patch}\nFix the problem, then run `pre-commit-blood restore`.")
+}
+
+test "a patch splits into files" {
+    let p = parts_of(b"diff --git a/x b/x\n@@\n+diff --git a\n-q\ndiff --git a/y b/y\nold mode\n")
+    assert p.len() == 2 && std.slice.eq(p[1].view_of(), b"diff --git a/y b/y\nold mode\n")
+    assert parts_of(b"").len() == 0
+}

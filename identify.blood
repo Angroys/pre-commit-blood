@@ -1,0 +1,208 @@
+/// File types: which tags a path has, from its kind, mode, name, shebang and first kilobyte.
+namespace precommit.identify
+
+/// Tag lookup tables, built once.
+pub struct Tables {
+    extensions: Map<str, str>
+    checked: Map<str, str>
+    names: Map<str, str>
+    interpreters: Map<str, str>
+}
+
+/// Each line holds a key, a space and its tags. Tags stay one string with a space on both ends, so
+/// that ` python ` can only match a whole tag.
+fn table(data: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for line in data.lines() {
+        let entry = line.trim()
+        let cut = entry.find(" ") ?? 0
+        if cut > 0 { out.insert(entry[0..cut].clone(), "${entry[cut..]} ") }
+    }
+    out
+}
+
+pub fn Tables.new() -> Tables {
+    Tables {
+        extensions: table(precommit.tags.EXTENSIONS)
+        checked: table(precommit.tags.CHECKED)
+        names: table(precommit.tags.NAMES)
+        interpreters: table(precommit.tags.INTERPRETERS)
+    }
+}
+
+const KINDS: str = " directory symlink socket file executable non-executable text binary "
+
+/// Whether any file can have this tag.
+pub fn is_known(tag: str) -> bool {
+    if tag.len() == 0 || tag.contains(" ") { return false }
+    if KINDS.contains(" $tag ") { return true }
+    for data in [precommit.tags.EXTENSIONS, precommit.tags.CHECKED, precommit.tags.NAMES, precommit.tags.INTERPRETERS] {
+        for line in data.lines() {
+            let entry = line.trim()
+            let cut = entry.find(" ") ?? 0
+            if cut > 0 && "${entry[cut..]} ".contains(" $tag ") { return true }
+        }
+    }
+    false
+}
+
+pub fn has(tags: str, tag: str) -> bool { tags.contains(" $tag ") }
+
+fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn base_name(path: str) -> str {
+    let cut = try { path.rfind("/")? + 1 } catch { NotFound => 0 }
+    path[cut..].clone()
+}
+
+fn Tables.by_name(t: Tables, path: str) -> str {
+    let name = base_name(path)
+    let out = ""
+    // "Dockerfile.xenial" counts as "Dockerfile".
+    if t.names.lookup(name) is .Some(found) { out = found }
+    else {
+        for part in name.split(".") {
+            if t.names.lookup(part) is .Some(found) { out = found; break }
+        }
+    }
+    // Leading dots don't start an extension.
+    let first: u64 = 0
+    while first < name.len() && name.byte(first) == '.' { first += 1 }
+    let dot = try { name.rfind(".")? } catch { NotFound => 0 }
+    if dot > first {
+        let ext = lower(name[dot + 1..])
+        if t.extensions.lookup(ext) is .Some(found) { out.push(found) }
+        else if t.checked.lookup(ext) is .Some(found) { out.push(found) }
+    }
+    out
+}
+
+fn Tables.by_interpreter(t: Tables, interpreter: str) -> str {
+    let name = base_name(interpreter)
+    // python3.5.2, then python3.5, then python3.
+    while name.len() > 0 {
+        if t.interpreters.lookup(name) is .Some(found) { return found }
+        let cut = name.rfind(".") ?? 0
+        name = name[0..cut].clone()
+    }
+    ""
+}
+
+/// At most `max` bytes from the start of a file.
+fn head(path: str, max: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let into = std.bytes.Bytes.new()
+    let failed: Option<std.sys.IoError> = .None
+    while into.len() < max {
+        let n = try { std.sys.Fs.read_some_max(fd, mut into, max - into.len())? } catch { e => { failed = .Some(e); 0 } }
+        if n == 0 { break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failed is .Some(e) { fail e }
+    into.into_vec()
+}
+
+/// No control characters beyond the ones that text files use.
+fn is_text(bytes: [u8]) -> bool {
+    for c in bytes {
+        if (c < 32 && !((c >= 7 && c <= 13) || c == 27)) || c == 127 { return false }
+    }
+    true
+}
+
+fn printable(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c > 126 || (c < 32 && !(c >= 9 && c <= 13)) { return false }
+    }
+    true
+}
+
+/// The command in the first line, without `/usr/bin/env`; empty when there is none.
+pub fn shebang(bytes: [u8]) -> Vec<str> {
+    if bytes.len() < 2 || bytes[0] != '#' || bytes[1] != '!' { return [] }
+    let end: u64 = 2
+    while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+    let line = std.text.from_utf8_slice(bytes[2..end]) ?? "\0"
+    if !printable(line) { return [] }
+    let cmd = try { precommit.words.split(line.trim())? } catch {
+        precommit.words.Unbalanced { .. } => { let out: Vec<str> = []; for w in line.split(" ") { if w.trim().len() > 0 { out.push(w.trim()) } }; out }
+    }
+    let skip: u64 = if cmd.len() > 0 && cmd[0] == "/usr/bin/env" { if cmd.len() > 1 && cmd[1] == "-S" { 2 } else { 1 } } else { 0 }
+    cmd.slice(skip, cmd.len())
+}
+
+const SHEBANG_MAX: u64 = 4096
+
+pub fn shebang_of(path: str) -> Vec<str> needs { std.sys.Fs } {
+    shebang(head(path, SHEBANG_MAX) ?? [])
+}
+
+pub fn executable(st: std.sys.Stat) -> bool { (st.mode & 0o111) != 0 }
+
+pub struct Unreadable { pub path: str }
+
+/// All tags of a path that `st`, its own status without following links, describes.
+pub fn Tables.of(t: Tables, path: str, st: std.sys.Stat) -> str needs { std.sys.Fs } fails { Unreadable } {
+    match st.mode & 0o170000 {
+        0o040000 => return " directory "
+        0o120000 => return " symlink "
+        0o140000 => return " socket "
+        _ => {}
+    }
+    let exec = executable(st)
+    let out = if exec { " file executable " } else { " file non-executable " }
+    let named = t.by_name(path)
+    if named.len() > 0 { out.push(named) }
+    else if exec {
+        let cmd = shebang_of(path)
+        if cmd.len() > 0 { out.push(t.by_interpreter(cmd[0])) }
+    }
+    if !has(out, "text") && !has(out, "binary") {
+        let start = try { head(path, 1024)? } catch { std.sys.IoError { .. } => fail Unreadable { path: path.clone() } }
+        out.push(if is_text(start) { " text " } else { " binary " })
+    }
+    out
+}
+
+test "names and extensions" {
+    let t = Tables.new()
+    assert has(t.by_name("a/b/x.PY"), "python")
+    assert has(t.by_name("Dockerfile.xenial"), "dockerfile")
+    assert has(t.by_name("setup.cfg"), "ini")
+    assert has(t.by_name("a.d/.bashrc"), "bash")
+    assert t.by_name(".py") == ""
+    assert t.by_name("noext") == ""
+    assert !has(t.by_name("x.pyi"), "py")
+}
+
+test "interpreters lose their version" {
+    let t = Tables.new()
+    assert has(t.by_interpreter("/usr/bin/python3.5.2"), "python3")
+    assert t.by_interpreter("nothing.1") == ""
+}
+
+test "shebangs" {
+    assert shebang(b"#!/usr/bin/env python3\nx") == ["python3"]
+    assert shebang(b"#!/usr/bin/env -S deno run\n") == ["deno", "run"]
+    assert shebang(b"#! /bin/sh -e") == ["/bin/sh", "-e"]
+    assert shebang(b"#!/bin/\x01sh\n").len() == 0
+    assert shebang(b"plain").len() == 0
+}
+
+test "known tags" {
+    assert is_known("python") && is_known("file") && is_known("plist") && is_known("shell")
+    assert !is_known("pythn") && !is_known("") && !is_known("text python")
+}
+
+test "text and binary" {
+    assert is_text(b"a\tb\r\n\x1b[0m\xc3\xa9")
+    assert !is_text(b"a\0b")
+}

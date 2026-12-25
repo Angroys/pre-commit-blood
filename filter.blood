@@ -1,0 +1,67 @@
+/// Python regular expressions for file names and for `language: pygrep`.
+namespace precommit.filter
+
+pub struct BadRegex { pub why: str }
+
+pub struct Regex { re: precommit.pyre.Re }
+
+/// A pattern for names of files.
+pub fn compile(pattern: str) -> Regex fails { BadRegex } {
+    try { Regex { re: precommit.pyre.compile(pattern, false, false, false)? } } catch { precommit.pyre.Bad { why } => fail BadRegex { why } }
+}
+
+/// A pattern for the bytes in files.
+pub fn compile_bytes(pattern: str, ignore_case: bool, multiline: bool) -> Regex fails { BadRegex } {
+    try { Regex { re: precommit.pyre.compile(pattern, true, ignore_case, multiline)? } } catch { precommit.pyre.Bad { why } => fail BadRegex { why } }
+}
+
+pub fn Regex.find(r: Regex, text: [u8], mut w: precommit.pyre.Work) -> Option<(u64, u64)> fails { BadRegex } {
+    try { r.re.search(text, mut w)? } catch { precommit.pyre.Endless {} => fail BadRegex { why: "matching takes too many steps" } }
+}
+
+pub fn Regex.hits(r: Regex, name: str) -> bool fails { BadRegex } {
+    let w = precommit.pyre.Work.new()
+    r.find(std.bytes.of_str(name), mut w)?.is_some()
+}
+
+/// An `files` and `exclude` pair; the defaults cost nothing.
+pub struct Filter { include: Option<Regex>, exclude: Option<Regex> }
+
+pub fn Filter.new(include: str, exclude: str) -> Filter fails { BadRegex } {
+    Filter {
+        include: if include.len() == 0 { .None } else { .Some(compile(include)?) }
+        exclude: if exclude == "^$$" { .None } else { .Some(compile(exclude)?) }
+    }
+}
+
+pub fn Filter.keeps(f: Filter, name: str) -> bool fails { BadRegex } {
+    if f.include is .Some(r) { if !r.hits(name)? { return false } }
+    if f.exclude is .Some(r) { if r.hits(name)? { return false } }
+    true
+}
+
+fn hit(pattern: str, text: str) -> bool fails { BadRegex } { compile(pattern)?.hits(text)? }
+
+test "Python patterns" {
+    assert hit(r"\.py$", "a/b.py")?
+    assert !hit(r"\.py$", "a/b.pyc")?
+    assert hit(r"^(?!vendor/).*\.js$", "src/x.js")?
+    assert !hit(r"^(?!vendor/).*\.js$", "vendor/x.js")?
+    assert hit(r"(?<=a)b", "ab")?
+    assert hit("(?x)^(\n  a/.*  # comment\n  |b\\.txt\n)$$", "b.txt")?
+    assert !hit("(?x)^(\n  a/.*  # comment\n  |b\\.txt\n)$$", "c.txt")?
+    assert hit(r"a\Z", "ba")? && !hit(r"a\Z", "a\n")? && hit("a$", "a\n")?
+    assert hit(r"(?P<q>x)(?P=q)", "xx")?
+    assert hit(r"(?i)readme", "README.md")?
+}
+
+test "bad patterns are refused" {
+    assert (try { let _ = compile("(")?; "" } catch { BadRegex { why } => why }).len() > 0
+    assert (try { let _ = compile("*a")?; "" } catch { BadRegex { why } => why }).len() > 0
+}
+
+test "include and exclude" {
+    let f = Filter.new(r"\.py$", "^tests/")?
+    assert f.keeps("a.py")? && !f.keeps("tests/a.py")? && !f.keeps("a.js")?
+    assert Filter.new("", "^$$")?.keeps("anything")?
+}

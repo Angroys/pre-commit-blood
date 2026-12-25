@@ -1,0 +1,1075 @@
+/// Python's `re`: the same syntax, the same refusals and the same matches, on bytes (as `pygrep`
+/// uses it) or on text (as `files` and `exclude` do).
+///
+/// The parser follows Python's rules for what a pattern may say. The matcher tries alternatives in
+/// Python's order and keeps what is left to try in a list, so long input can't exhaust the stack.
+namespace precommit.pyre
+
+pub struct Bad { pub why: str }
+
+/// A match takes more steps than anybody would wait for.
+pub struct Endless {}
+
+const MANY: u64 = 4_294_967_295
+const NONE: u64 = 18_446_744_073_709_551_615
+const MAX_STEPS: u64 = 20_000_000_000
+const MAX_DEPTH: u64 = 200
+
+// Flags, as in Python.
+const I: u32 = 2
+const L: u32 = 4
+const M: u32 = 8
+const S: u32 = 16
+const U: u32 = 32
+const X: u32 = 64
+const A: u32 = 256
+const TYPES: u32 = 292
+
+@derive(Copy)
+enum Item {
+    Range { lo: u32, hi: u32 }
+    Digit(bool)
+    Space(bool)
+    Word(bool)
+}
+
+/// A set of characters. `low` answers for the first 256.
+struct Class { items: Vec<Item>, neg: bool, fold: bool, ascii: bool, low: Vec<bool> }
+
+@derive(Copy, Eq)
+enum Mode { Greedy, Lazy, Atomic }
+
+@derive(Copy, Eq)
+enum Spot { Begin, BeginLine, End, EndLine, VeryEnd, Edge, Inside, AsciiEdge, AsciiInside }
+
+/// How a repeated reference compares.
+@derive(Copy, Eq)
+enum Fold { Exact, Ascii, Unicode }
+
+enum Node {
+    Char { c: u32, fold: Fold }
+    Any(bool)
+    Set(u64)
+    At(Spot)
+    Seq(Vec<Node>)
+    Alt(Vec<Node>)
+    Rep { of: Vec<Node>, min: u64, max: u64, mode: Mode }
+    /// `slot` is 0 for a group without a number.
+    Group { slot: u64, of: Vec<Node> }
+    Look { of: Vec<Node>, ahead: bool, neg: bool, width: u64 }
+    Atomic(Vec<Node>)
+    Ref { group: u64, fold: Fold }
+    /// The two branches of `(?(1)a|b)`.
+    Cond { group: u64, of: Vec<Node> }
+    Never
+}
+
+@derive(Copy)
+enum Ins {
+    Byte(u8)
+    /// One character of text outside of ASCII.
+    Char(u32)
+    /// One character, compared by its key.
+    Folded { key: u32, ascii: bool }
+    Any(bool)
+    Set(u64)
+    At(Spot)
+    /// Try the next one, then `other`.
+    Split(u64)
+    Jump(u64)
+    Save(u64)
+    /// Repeats the instruction behind it, which takes one character.
+    Rep { min: u64, max: u64, mode: Mode }
+    Start(u64)
+    /// The body follows, and jumps back here; `out` is past it.
+    Loop { slot: u64, min: u64, max: u64, lazy: bool, out: u64 }
+    Look { ahead: bool, neg: bool, width: u64, next: u64 }
+    Atomic(u64)
+    Ref { group: u64, fold: Fold }
+    Cond { group: u64, no: u64 }
+    Never
+    Done
+}
+
+pub struct Re {
+    code: Vec<Ins>
+    sets: Vec<Class>
+    /// Numbers 2n and 2n+1 are where group n+1 starts and ends.
+    saves: u64
+    loops: u64
+    /// The pattern works on bytes, not on UTF-8.
+    bytes: bool
+    /// Bytes that a match can start with; empty when it can start with anything or be empty.
+    first: Vec<bool>
+    /// A match starts where the text does.
+    fixed: bool
+    word: Vec<(u32, u32)>
+    digit: Vec<(u32, u32)>
+}
+
+// ---- Characters
+
+fn lower(c: u32, ascii: bool) -> u32 {
+    if c < 128 || ascii { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    if c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) { return c }
+    if c == 0x130 { return 'i' }
+    std.text.lower_char(std.text.Char(c))
+}
+
+/// Characters with the same key are the same when case is ignored.
+fn key(c: u32, ascii: bool) -> u32 {
+    let l = lower(c, ascii)
+    if l < 128 || ascii { return l }
+    if l > 0x10FFFF || (l >= 0xD800 && l < 0xE000) { return l }
+    // Python counts lower case letters that share an upper case one, like the two kinds of s.
+    lower(std.text.upper_char(std.text.Char(l)), false)
+}
+
+/// Letters outside of the pairs that `lower` and `upper` know.
+const ODD: [(u32, u32); 24] = [
+    ('i', 0x130), ('i', 0x131), ('s', 0x17F), ('k', 0x212A), (0xE5, 0x212B), (0x3BC, 0xB5), (0x3B9, 0x345), (0x3B9, 0x1FBE)
+    (0x3B2, 0x3D0), (0x3B5, 0x3F5), (0x3B8, 0x3D1), (0x3B8, 0x3F4), (0x3BA, 0x3F0), (0x3C0, 0x3D6), (0x3C1, 0x3F1), (0x3C3, 0x3C2)
+    (0x3C6, 0x3D5), (0x3C9, 0x2126), (0x1E61, 0x1E9B), (0xDF, 0x1E9E), (0x1C6, 0x1C5), (0x1C9, 0x1C8), (0x1CC, 0x1CB), (0x1F3, 0x1F2)
+]
+
+fn within(table: [(u32, u32)], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < table[mid].0 { hi = mid } else if c >= table[mid].1 { lo = mid + 1 } else { return true }
+    }
+    false
+}
+
+fn is_word(re: Re, c: u32, ascii: bool) -> bool {
+    if c < 128 || ascii { return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+    within(re.word, c)
+}
+
+fn is_digit(re: Re, c: u32, ascii: bool) -> bool {
+    if c < 128 || ascii { c >= '0' && c <= '9' } else { within(re.digit, c) }
+}
+
+fn is_space(c: u32, ascii: bool) -> bool {
+    if c == ' ' || (c >= 9 && c <= 13) { return true }
+    if ascii { return false }
+    (c >= 0x1C && c <= 0x1F) || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+fn listed(re: Re, k: Class, c: u32) -> bool {
+    for it in k.items {
+        let yes = match it {
+            .Range { lo, hi } => c >= lo && c <= hi
+            .Digit(want) => is_digit(re, c, k.ascii) == want
+            .Space(want) => is_space(c, k.ascii) == want
+            .Word(want) => is_word(re, c, k.ascii) == want
+        }
+        if yes { return true }
+    }
+    false
+}
+
+/// Whether the set has `c`, without its table.
+fn has(re: Re, k: Class, c: u32) -> bool {
+    if !k.fold { return listed(re, k, c) != k.neg }
+    let small = lower(c, k.ascii)
+    let found = listed(re, k, small)
+    if !found {
+        // A range counts when any other form of the letter is in it.
+        let ranges = Class { items: [i for i in k.items if i is .Range { .. }], neg: false, fold: false, ascii: k.ascii, low: [] }
+        let forms: Vec<u32> = [c]
+        if small < 128 { if small >= 'a' && small <= 'z' { forms.push(small - 32) } }
+        else if !k.ascii && small <= 0x10FFFF && !(small >= 0xD800 && small < 0xE000) { let up: u32 = std.text.upper_char(std.text.Char(small)); forms.push(up); forms.push(key(c, false)) }
+        if !k.ascii { for o in ODD { if o.0 == key(c, false) { forms.push(o.1); forms.push(o.0) } } }
+        for f in forms { if listed(re, ranges, f) { found = true; break } }
+    }
+    found != k.neg
+}
+
+// ---- Reading a pattern
+
+struct Group { closed: bool, lo: u64, hi: u64 }
+
+struct Parser {
+    src: Vec<u32>
+    i: u64
+    bytes: bool
+    flags: u32
+    groups: Vec<Group>
+    names: Map<str, u64>
+    /// Groups from this one on are part of a lookbehind that is still open.
+    behind: Option<u64>
+    /// Groups that a condition asks about.
+    asked: Vec<u64>
+    sets: Vec<Class>
+    /// `(?x)` turned up: start again with it.
+    again: bool
+    wide_word: bool
+}
+
+fn bad(why: str) -> Bad { Bad { why: why.clone() } }
+
+fn letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+fn digit(c: u32) -> bool { c >= '0' && c <= '9' }
+fn octal(c: u32) -> bool { c >= '0' && c <= '7' }
+
+fn flag_of(c: u32) -> u32 {
+    if c == 'i' { I } else if c == 'L' { L } else if c == 'm' { M } else if c == 's' { S } else if c == 'x' { X } else if c == 'a' { A } else if c == 'u' { U } else { 0 }
+}
+
+/// The next character, or 0x110000 at the end.
+fn Parser.next(p: Parser) -> u32 { if p.i < p.src.len() { p.src[p.i] } else { 0x110000 } }
+
+fn Parser.eat(mut p: Parser, c: u32) -> bool {
+    if p.next() != c { return false }
+    p.i += 1
+    true
+}
+
+/// Takes the next character, which has to be there.
+fn Parser.take(mut p: Parser, why: str) -> u32 fails { Bad } {
+    if p.i >= p.src.len() { fail bad(why) }
+    p.i += 1
+    p.src[p.i - 1]
+}
+
+fn Parser.fold(p: Parser, flags: u32) -> Fold {
+    if flags & I == 0 { .Exact } else if p.bytes || flags & A != 0 { .Ascii } else { .Unicode }
+}
+
+fn Parser.ascii(p: Parser, flags: u32) -> bool { p.bytes || flags & A != 0 }
+
+/// A name up to `end`.
+fn Parser.until(mut p: Parser, end: u32) -> str fails { Bad } {
+    let out = ""
+    while true {
+        let c = p.take("missing group name or its end")?
+        if c == end { break }
+        out.push(std.text.from_scalar(c))
+    }
+    if out.len() == 0 { fail bad("missing group name") }
+    out
+}
+
+fn Parser.check_name(p: Parser, name: str) fails { Bad } {
+    let first = true
+    for c in name.chars() {
+        let good = letter(c) || c == '_' || (digit(c) && !first) || (c >= 128 && !p.bytes && std.text.is_alphanumeric(c))
+        if !good { fail bad("bad character in group name ${precommit.value.repr(name)}") }
+        first = false
+    }
+}
+
+/// Refuses references to groups that are not complete.
+fn Parser.check_group(p: Parser, group: u64) fails { Bad } {
+    if group >= p.groups.len() || !p.groups[group].closed { fail bad("cannot refer to an open group") }
+    p.check_behind(group)?
+}
+
+fn Parser.check_behind(p: Parser, group: u64) fails { Bad } {
+    if p.behind is .Some(from) {
+        if group >= p.groups.len() || !p.groups[group].closed { fail bad("cannot refer to an open group") }
+        if group >= from { fail bad("cannot refer to group defined in the same lookbehind subpattern") }
+    }
+}
+
+fn plus(a: u64, b: u64) -> u64 { if a >= MANY || b >= MANY || a + b >= MANY { MANY } else { a + b } }
+fn times(a: u64, b: u64) -> u64 { if a == 0 || b == 0 { 0 } else if a >= MANY || b >= MANY || a * b >= MANY { MANY } else { a * b } }
+
+/// The fewest and the most characters that `n` takes.
+fn Parser.width(p: Parser, n: Node) -> (u64, u64) {
+    match n {
+        .Char { .. } | .Any(_) | .Set(_) => (1, 1)
+        .At(_) | .Look { .. } | .Never => (0, 0)
+        .Seq(xs) => {
+            let lo: u64 = 0
+            let hi: u64 = 0
+            for x in xs { let w = p.width(x); lo = plus(lo, w.0); hi = plus(hi, w.1) }
+            (lo, hi)
+        }
+        .Alt(xs) | .Cond { of: xs, .. } => {
+            let lo = MANY
+            let hi: u64 = 0
+            for x in xs { let w = p.width(x); lo = std.num.min(lo, w.0); hi = std.num.max(hi, w.1) }
+            (lo, hi)
+        }
+        .Rep { of, min, max, .. } => { let w = p.width(of[0]); (times(w.0, min), times(w.1, max)) }
+        .Group { of, .. } => p.width(of[0])
+        .Atomic(of) => p.width(of[0])
+        .Ref { group, .. } => (p.groups[group].lo, p.groups[group].hi)
+    }
+}
+
+fn Parser.one(p: Parser, c: u32, flags: u32) -> Node {
+    let fold = p.fold(flags)
+    // Letters without another case are compared as they are.
+    if fold == .Ascii && !letter(c) { return .Char { c, fold: .Exact } }
+    .Char { c, fold }
+}
+
+fn Parser.add_set(mut p: Parser, items: Vec<Item>, neg: bool, flags: u32) -> Node {
+    for i in items { if !(i is .Range { .. }) && !p.ascii(flags) { p.wide_word = true } }
+    p.sets.push(Class { items: items.clone(), neg, fold: flags & I != 0, ascii: p.ascii(flags), low: [] })
+    .Set(p.sets.len() - 1)
+}
+
+fn Parser.hex(mut p: Parser, n: u64) -> u32 fails { Bad } {
+    let v: u32 = 0
+    for _ in 0..n {
+        let c = p.next()
+        let d: u32 = if digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail bad("incomplete escape") }
+        if v > 0x10FFFF { fail bad("bad escape") }
+        v = v * 16 + d
+        p.i += 1
+    }
+    if v > 0x10FFFF { fail bad("bad escape") }
+    v
+}
+
+/// What follows a backslash and means the same everywhere; `.None` when `c` is no such escape.
+fn Parser.plain_escape(mut p: Parser, c: u32) -> Option<u32> fails { Bad } {
+    if c == 'a' { return .Some(7) }
+    if c == 'f' { return .Some(12) }
+    if c == 'n' { return .Some(10) }
+    if c == 'r' { return .Some(13) }
+    if c == 't' { return .Some(9) }
+    if c == 'v' { return .Some(11) }
+    if c == 'x' { return .Some(p.hex(2)?) }
+    if !p.bytes && c == 'u' { return .Some(p.hex(4)?) }
+    if !p.bytes && c == 'U' { return .Some(p.hex(8)?) }
+    if !p.bytes && c == 'N' { fail bad("names of characters (\\N{...}) are not supported; write \\u and its number") }
+    .None
+}
+
+fn category(c: u32) -> Option<Item> {
+    if c == 'd' { return .Some(.Digit(true)) }
+    if c == 'D' { return .Some(.Digit(false)) }
+    if c == 's' { return .Some(.Space(true)) }
+    if c == 'S' { return .Some(.Space(false)) }
+    if c == 'w' { return .Some(.Word(true)) }
+    if c == 'W' { return .Some(.Word(false)) }
+    .None
+}
+
+fn Parser.escape(mut p: Parser, flags: u32) -> Node fails { Bad } {
+    let c = p.take("bad escape (end of pattern)")?
+    if category(c) is .Some(item) { return p.add_set([item], false, flags & ~I) }
+    let ascii = p.ascii(flags)
+    if (c == 'b' || c == 'B') && !ascii { p.wide_word = true }
+    if c == 'A' { return .At(.Begin) }
+    if c == 'Z' { return .At(.VeryEnd) }
+    if c == 'b' { return .At(if ascii { .AsciiEdge } else { .Edge }) }
+    if c == 'B' { return .At(if ascii { .AsciiInside } else { .Inside }) }
+    if p.plain_escape(c)? is .Some(x) { return p.one(x, flags) }
+    if c == '0' {
+        let v: u32 = 0
+        for _ in 0..2 { if octal(p.next()) { v = v * 8 + (p.next() - '0'); p.i += 1 } }
+        return p.one(v, flags)
+    }
+    if digit(c) {
+        let group = (c - '0').to_u64()
+        if digit(p.next()) {
+            let d = p.next()
+            p.i += 1
+            if octal(c) && octal(d) && octal(p.next()) {
+                let v = (c - '0') * 64 + (d - '0') * 8 + (p.next() - '0')
+                p.i += 1
+                if v > 255 { fail bad("octal escape value outside of range 0-0o377") }
+                return p.one(v, flags)
+            }
+            group = group * 10 + (d - '0').to_u64()
+        }
+        if group >= p.groups.len() { fail bad("invalid group reference $group") }
+        p.check_group(group)?
+        return .Ref { group, fold: p.fold(flags) }
+    }
+    if letter(c) { fail bad("bad escape \\${std.text.from_scalar(c)}") }
+    p.one(c, flags)
+}
+
+/// One end of a range, or a category, inside of `[]`.
+fn Parser.member(mut p: Parser, c: u32) -> Item fails { Bad } {
+    if c != '\\' { return .Range { lo: c, hi: c } }
+    let e = p.take("bad escape (end of pattern)")?
+    if e == 'b' { return .Range { lo: 8, hi: 8 } }
+    if category(e) is .Some(item) { return item }
+    if p.plain_escape(e)? is .Some(x) { return .Range { lo: x, hi: x } }
+    if octal(e) {
+        let v = e - '0'
+        for _ in 0..2 { if octal(p.next()) { v = v * 8 + (p.next() - '0'); p.i += 1 } }
+        if v > 255 { fail bad("octal escape value outside of range 0-0o377") }
+        return .Range { lo: v, hi: v }
+    }
+    if letter(e) || digit(e) { fail bad("bad escape \\${std.text.from_scalar(e)}") }
+    .Range { lo: e, hi: e }
+}
+
+fn Parser.brackets(mut p: Parser, flags: u32) -> Node fails { Bad } {
+    let why = "unterminated character set"
+    let items: Vec<Item> = []
+    let neg = p.eat('^')
+    while true {
+        let c = p.take(why)?
+        if c == ']' && items.len() > 0 { break }
+        let a = p.member(c)?
+        if !p.eat('-') { items.push(a); continue }
+        let d = p.take(why)?
+        if d == ']' { items.push(a); items.push(.Range { lo: '-', hi: '-' }); break }
+        let b = p.member(d)?
+        if a is .Range { lo, .. } && b is .Range { hi, .. } {
+            if hi < lo { fail bad("bad character range") }
+            items.push(.Range { lo, hi })
+        } else { fail bad("bad character range") }
+    }
+    p.add_set(items, neg, flags)
+}
+
+/// The flags after `(?`: those of the whole pattern (`.None`), or those to turn on and off in a group.
+fn Parser.flag_group(mut p: Parser, first: u32) -> Option<(u32, u32)> fails { Bad } {
+    let on: u32 = 0
+    let off: u32 = 0
+    let c = first
+    if c != '-' {
+        while true {
+            let f = flag_of(c)
+            if f == L && !p.bytes { fail bad("bad inline flags: cannot use 'L' flag with a str pattern") }
+            if f == U && p.bytes { fail bad("bad inline flags: cannot use 'u' flag with a bytes pattern") }
+            on = on | f
+            if f & TYPES != 0 && on & TYPES != f { fail bad("bad inline flags: flags 'a', 'u' and 'L' are incompatible") }
+            c = p.take("missing -, : or )")?
+            if c == ')' || c == '-' || c == ':' { break }
+            if flag_of(c) == 0 { fail bad(if letter(c) { "unknown flag" } else { "missing -, : or )" }) }
+        }
+    }
+    if c == ')' {
+        if on & X != 0 && p.flags & X == 0 { p.again = true }
+        p.flags = p.flags | on
+        return .None
+    }
+    if c == '-' {
+        c = p.take("missing flag")?
+        if flag_of(c) == 0 { fail bad(if letter(c) { "unknown flag" } else { "missing flag" }) }
+        while true {
+            let f = flag_of(c)
+            if f & TYPES != 0 { fail bad("bad inline flags: cannot turn off flags 'a', 'u' and 'L'") }
+            off = off | f
+            c = p.take("missing :")?
+            if c == ':' { break }
+            if flag_of(c) == 0 { fail bad(if letter(c) { "unknown flag" } else { "missing :" }) }
+        }
+    }
+    if on & off != 0 { fail bad("bad inline flags: flag turned on and off") }
+    .Some((on, off))
+}
+
+/// Everything after `(`. `.None` for what matches nothing by itself, like a comment.
+fn Parser.group(mut p: Parser, flags: u32, depth: u64, first: bool) -> Option<Node> fails { Bad } {
+    let slot: u64 = 0
+    let atomic = false
+    let inner = flags
+    if p.eat('?') {
+        let c = p.take("unexpected end of pattern")?
+        if c == 'P' {
+            let d = p.take("unexpected end of pattern")?
+            if d == '=' {
+                let name = p.until(')')?
+                p.check_name(name)?
+                let .Some(group) = p.names.lookup(name) else { fail bad("unknown group name ${precommit.value.repr(name)}") }
+                p.check_group(group)?
+                return .Some(.Ref { group, fold: p.fold(flags) })
+            }
+            if d != '<' { fail bad("unknown extension ?P${std.text.from_scalar(d)}") }
+            let name = p.until('>')?
+            p.check_name(name)?
+            slot = p.groups.len()
+            p.groups.push(Group { closed: false, lo: 0, hi: 0 })
+            if p.names.contains(name) { fail bad("redefinition of group name ${precommit.value.repr(name)}") }
+            p.names.insert(name.clone(), slot)
+        } else if c == ':' {
+        } else if c == '#' {
+            while p.take("missing ), unterminated comment")? != ')' {}
+            return .None
+        } else if c == '=' || c == '!' || c == '<' {
+            let ahead = c != '<'
+            let kind = if ahead { c } else { p.take("unexpected end of pattern")? }
+            if kind != '=' && kind != '!' { fail bad("unknown extension ?<${std.text.from_scalar(kind)}") }
+            let outermost = !ahead && p.behind.is_none()
+            if outermost { p.behind = .Some(p.groups.len()) }
+            let of = p.branches(flags, depth + 1)?
+            if outermost { p.behind = .None }
+            if !p.eat(')') { fail bad("missing ), unterminated subpattern") }
+            let w = p.width(of)
+            if !ahead && w.0 != w.1 { fail bad("look-behind requires fixed-width pattern") }
+            return .Some(.Look { of: [of], ahead, neg: kind == '!', width: w.0 })
+        } else if c == '(' {
+            let name = p.until(')')?
+            let number = true
+            for x in name.chars() { if !digit(x) { number = false } }
+            let group: u64 = 0
+            if number {
+                group = std.num.parse_u64(name) ?? MANY
+                if group == 0 { fail bad("bad group number") }
+                if group > 1_000_000 { fail bad("invalid group reference $name") }
+                p.asked.push(group)
+            } else {
+                p.check_name(name)?
+                let .Some(g) = p.names.lookup(name) else { fail bad("unknown group name ${precommit.value.repr(name)}") }
+                group = g
+            }
+            p.check_behind(group)?
+            let yes = p.sequence(flags, depth + 1, false)?
+            let no = Node.Seq([])
+            if p.eat('|') {
+                no = p.sequence(flags, depth + 1, false)?
+                if p.next() == '|' { fail bad("conditional backref with more than two branches") }
+            }
+            if !p.eat(')') { fail bad("missing ), unterminated subpattern") }
+            return .Some(.Cond { group, of: [yes, no] })
+        } else if c == '>' { atomic = true }
+        else if flag_of(c) != 0 || c == '-' {
+            let .Some(change) = p.flag_group(c)? else {
+                if !first { fail bad("global flags not at the start of the expression") }
+                return .None
+            }
+            if change.0 & TYPES != 0 { inner = inner & ~TYPES }
+            inner = (inner | change.0) & ~change.1
+        } else { fail bad("unknown extension ?${std.text.from_scalar(c)}") }
+    } else {
+        slot = p.groups.len()
+        p.groups.push(Group { closed: false, lo: 0, hi: 0 })
+    }
+    let of = p.branches(inner, depth + 1)?
+    if !p.eat(')') { fail bad("missing ), unterminated subpattern") }
+    if slot > 0 {
+        let w = p.width(of)
+        p.groups[slot] = Group { closed: true, lo: w.0, hi: w.1 }
+    }
+    // Only groups that do nothing but hold together can be told from their content.
+    .Some(if atomic { .Atomic([of]) } else { .Group { slot, of: [of] } })
+}
+
+/// How often what came before is repeated: `.None` when `c` begins no repeat here.
+fn Parser.count(mut p: Parser, c: u32) -> Option<(u64, u64)> fails { Bad } {
+    if c == '?' { return .Some((0, 1)) }
+    if c == '*' { return .Some((0, MANY)) }
+    if c == '+' { return .Some((1, MANY)) }
+    if p.next() == '}' { return .None }
+    let here = p.i
+    let lo = ""
+    let hi = ""
+    while digit(p.next()) { lo.push(std.text.from_scalar(p.next())); p.i += 1 }
+    if p.eat(',') { while digit(p.next()) { hi.push(std.text.from_scalar(p.next())); p.i += 1 } } else { hi = lo.clone() }
+    if !p.eat('}') { p.i = here; return .None }
+    let min = if lo.len() > 0 { std.num.parse_u64(lo) ?? MANY } else { 0 }
+    let max = if hi.len() > 0 { std.num.parse_u64(hi) ?? MANY } else { MANY }
+    if (lo.len() > 0 && min >= MANY) || (hi.len() > 0 && max >= MANY) { fail bad("the repetition number is too large") }
+    if max < min { fail bad("min repeat greater than max repeat") }
+    .Some((min, max))
+}
+
+/// One alternative.
+fn Parser.sequence(mut p: Parser, given: u32, depth: u64, first: bool) -> Node fails { Bad } {
+    if depth > MAX_DEPTH { fail bad("nested too deeply") }
+    let flags = given
+    let out: Vec<Node> = []
+    while p.i < p.src.len() {
+        let c = p.src[p.i]
+        if c == '|' || c == ')' { break }
+        p.i += 1
+        if flags & X != 0 {
+            if c == ' ' || (c >= 9 && c <= 13) { continue }
+            if c == '#' {
+                while p.i < p.src.len() { p.i += 1; if p.src[p.i - 1] == '\n' { break } }
+                continue
+            }
+        }
+        if c == '\\' { out.push(p.escape(flags)?) }
+        else if c == '[' { out.push(p.brackets(flags)?) }
+        else if c == '.' { out.push(.Any(flags & S != 0)) }
+        else if c == '^' { out.push(.At(if flags & M != 0 { .BeginLine } else { .Begin })) }
+        else if c == '$' { out.push(.At(if flags & M != 0 { .EndLine } else { .End })) }
+        else if c == '(' {
+            let had = p.flags
+            if p.group(flags, depth, first && out.len() == 0)? is .Some(n) { out.push(n) }
+            if p.again { return .Seq([]) }
+            if p.flags != had {
+                if p.flags & TYPES != 0 { flags = flags & ~TYPES }
+                flags = flags | p.flags
+            }
+        }
+        else if c == '*' || c == '+' || c == '?' || c == '{' {
+            let .Some(n) = p.count(c)? else { out.push(p.one(c, flags)); continue }
+            let mode: Mode = if p.eat('?') { .Lazy } else if p.eat('+') { .Atomic } else { .Greedy }
+            let .Some(item) = out.try_pop() else { fail bad("nothing to repeat") }
+            if item is .At(_) { fail bad("nothing to repeat") }
+            if item is .Rep { .. } { fail bad("multiple repeat") }
+            out.push(.Rep { of: [item], min: n.0, max: n.1, mode })
+        }
+        else { out.push(p.one(c, flags)) }
+    }
+    .Seq(out)
+}
+
+/// Alternatives up to `)` or the end.
+fn Parser.branches(mut p: Parser, flags: u32, depth: u64) -> Node fails { Bad } {
+    let all: Vec<Node> = []
+    let now = flags
+    while true {
+        all.push(p.sequence(now, depth, depth == 0 && all.len() == 0)?)
+        if p.again { return .Seq([]) }
+        if depth == 0 { now = p.flags }
+        if !p.eat('|') { break }
+    }
+    if all.len() == 1 { return all.try_pop() ?? Node.Never }
+    .Alt(all)
+}
+
+// ---- Code
+
+struct Emit { code: Vec<Ins>, loops: u64, bytes: bool }
+
+fn Emit.char(e: Emit, c: u32, fold: Fold) -> Ins {
+    if fold != .Exact { return .Folded { key: key(c, fold == .Ascii), ascii: fold == .Ascii } }
+    if e.bytes || c < 128 { .Byte(c.to_u8()) } else { .Char(c) }
+}
+
+/// The one instruction for a node that takes one character.
+fn Emit.single(e: Emit, n: Node) -> Option<Ins> {
+    match n {
+        .Char { c, fold } => .Some(e.char(c, fold))
+        .Any(all) => .Some(.Any(all))
+        .Set(s) => .Some(.Set(s))
+        .Seq(xs) => if xs.len() == 1 { e.single(xs[0]) } else { .None }
+        .Group { slot, of } => if slot == 0 { e.single(of[0]) } else { .None }
+        _ => .None
+    }
+}
+
+fn Emit.node(mut e: Emit, n: Node) {
+    match n {
+        .Char { c, fold } => e.code.push(e.char(c, fold))
+        .Any(all) => e.code.push(.Any(all))
+        .Set(s) => e.code.push(.Set(s))
+        .At(spot) => e.code.push(.At(spot))
+        .Seq(xs) => { for x in xs { e.node(x) } }
+        .Alt(xs) => {
+            let jumps: Vec<u64> = []
+            for i in 0..xs.len() {
+                if i + 1 == xs.len() { e.node(xs[i]); break }
+                let split = e.code.len()
+                e.code.push(.Never)
+                e.node(xs[i])
+                jumps.push(e.code.len())
+                e.code.push(.Never)
+                e.code[split] = .Split(e.code.len())
+            }
+            for j in jumps { e.code[j] = .Jump(e.code.len()) }
+        }
+        .Rep { of, min, max, mode } => {
+            if e.single(of[0]) is .Some(one) {
+                e.code.push(.Rep { min, max, mode })
+                e.code.push(one)
+                return
+            }
+            let around = e.code.len()
+            if mode == .Atomic { e.code.push(.Never) }
+            let slot = e.loops
+            e.loops += 1
+            e.code.push(.Start(slot))
+            let at = e.code.len()
+            e.code.push(.Never)
+            e.node(of[0])
+            e.code.push(.Jump(at))
+            e.code[at] = .Loop { slot, min, max, lazy: mode == .Lazy, out: e.code.len() }
+            if mode == .Atomic {
+                e.code.push(.Done)
+                e.code[around] = .Atomic(e.code.len())
+            }
+        }
+        .Group { slot, of } => {
+            if slot > 0 { e.code.push(.Save(slot * 2 - 2)) }
+            e.node(of[0])
+            if slot > 0 { e.code.push(.Save(slot * 2 - 1)) }
+        }
+        .Look { of, ahead, neg, width } => {
+            let at = e.code.len()
+            e.code.push(.Never)
+            e.node(of[0])
+            e.code.push(.Done)
+            e.code[at] = .Look { ahead, neg, width, next: e.code.len() }
+        }
+        .Atomic(of) => {
+            let at = e.code.len()
+            e.code.push(.Never)
+            e.node(of[0])
+            e.code.push(.Done)
+            e.code[at] = .Atomic(e.code.len())
+        }
+        .Ref { group, fold } => e.code.push(.Ref { group, fold })
+        .Cond { group, of } => {
+            let at = e.code.len()
+            e.code.push(.Never)
+            e.node(of[0])
+            let jump = e.code.len()
+            e.code.push(.Never)
+            e.code[at] = .Cond { group, no: e.code.len() }
+            e.node(of[1])
+            e.code[jump] = .Jump(e.code.len())
+        }
+        .Never => e.code.push(.Never)
+    }
+}
+
+/// Adds the bytes that `n` can start with; true when it can also match without taking any.
+fn starts(re: Re, n: Node, mut out: Vec<bool>) -> bool {
+    match n {
+        .Char { c, fold } => {
+            if fold == .Exact {
+                if re.bytes || c < 128 { out[(c & 255).to_u64()] = true } else { out[std.text.from_scalar(c).byte(0).to_u64()] = true }
+            } else {
+                let k = key(c, fold == .Ascii)
+                if k < 128 {
+                    out[k.to_u64()] = true
+                    if k >= 'a' && k <= 'z' { out[(k - 32).to_u64()] = true }
+                }
+                if fold == .Unicode { for b in 128..256 { out[b] = true } }
+            }
+            false
+        }
+        .Any(_) => { for b in 0..256 { out[b] = true }; false }
+        .Set(s) => {
+            for b in 0..256 { if (b >= 128 && !re.bytes) || re.sets[s].low[b] { out[b] = true } }
+            false
+        }
+        .At(_) | .Look { .. } => true
+        .Seq(xs) => { for x in xs { if !starts(re, x, mut out) { return false } }; true }
+        .Alt(xs) => {
+            let empty = false
+            for x in xs { if starts(re, x, mut out) { empty = true } }
+            empty
+        }
+        .Rep { of, min, max, .. } => if max == 0 { true } else { starts(re, of[0], mut out) || min == 0 }
+        .Group { of, .. } => starts(re, of[0], mut out)
+        .Atomic(of) => starts(re, of[0], mut out)
+        .Ref { .. } | .Cond { .. } => { for b in 0..256 { out[b] = true }; true }
+        .Never => false
+    }
+}
+
+/// Whether every match of `n` starts where the text does.
+fn is_fixed(n: Node) -> bool {
+    match n {
+        .At(s) => s == .Begin
+        .Seq(xs) => { for x in xs { if is_fixed(x) { return true }; if !(x is .At(_)) { return false } }; false }
+        .Alt(xs) => { for x in xs { if !is_fixed(x) { return false } }; true }
+        .Group { of, .. } => is_fixed(of[0])
+        _ => false
+    }
+}
+
+fn table(names: Vec<str>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for n in names {
+        let r = regex.ucd.general_ranges(n)
+        for i in 0..r.len() { let c: regex.Chars = r.get(i); out.push((c.lo.to_u32(), c.hi.to_u32())) }
+    }
+    out.sort()
+    out
+}
+
+/// `re.compile(pattern, flags)`, on bytes when `bytes` is set. `multiline` is `MULTILINE | DOTALL`.
+pub fn compile(pattern: str, bytes: bool, ignore_case: bool, multiline: bool) -> Re fails { Bad } {
+    let src: Vec<u32> = if bytes { [b.to_u32() for b in std.bytes.of_str(pattern)] } else { precommit.words.scalars(pattern) }
+    let flags: u32 = (if ignore_case { I } else { 0 }) | (if multiline { M | S } else { 0 })
+    let p = Parser { src, i: 0, bytes, flags, groups: [Group { closed: false, lo: 0, hi: 0 }], names: Map.new(), behind: .None, asked: [], sets: [], again: false, wide_word: false }
+    let tree = p.branches(flags, 0)?
+    if p.again {
+        flags = flags | X
+        p = Parser { src: p.src.clone(), i: 0, bytes, flags, groups: [Group { closed: false, lo: 0, hi: 0 }], names: Map.new(), behind: .None, asked: [], sets: [], again: false, wide_word: false }
+        tree = p.branches(flags, 0)?
+    }
+    if p.i < p.src.len() { fail bad("unbalanced parenthesis") }
+    for g in p.asked { if g >= p.groups.len() { fail bad("invalid group reference $g") } }
+    let e = Emit { code: [], loops: 0, bytes }
+    e.node(tree)
+    e.code.push(.Done)
+    let re = Re { code: e.code.clone(), sets: p.sets.clone(), saves: p.groups.len() * 2 - 2, loops: e.loops, bytes, first: [], fixed: is_fixed(tree), word: [], digit: [] }
+    if p.wide_word { re.word = table(["L", "N"]); re.digit = table(["Nd"]) }
+    for s in 0..re.sets.len() {
+        let low: Vec<bool> = [has(re, re.sets[s], c.to_u32()) for c in 0..256]
+        re.sets[s].low = low
+    }
+    let first: Vec<bool> = Vec.filled(256, false)
+    if !starts(re, tree, mut first) { re.first = first }
+    re
+}
+
+// ---- Matching
+
+/// What to do when a try fails, newest first.
+@derive(Copy)
+enum Back {
+    /// Go on at `pc`.
+    Try { pc: u64, pos: u64 }
+    /// Give back one character of a repeat, down to `floor`.
+    Less { pc: u64, floor: u64, pos: u64 }
+    /// Take one more character, up to `left` times.
+    More { pc: u64, pos: u64, left: u64 }
+    /// Go once more through a lazy loop.
+    Again { pc: u64, pos: u64 }
+    /// Put an earlier value back.
+    Save { slot: u64, old: u64 }
+    Count { slot: u64, n: u64, last: u64 }
+}
+
+pub struct Work { stack: Vec<Back>, saves: Vec<u64>, counts: Vec<u64>, lasts: Vec<u64>, steps: u64 }
+
+pub fn Work.new() -> Work { Work { stack: [], saves: [], counts: [], lasts: [], steps: 0 } }
+
+/// The character at `i` of UTF-8 text, and where the next one starts.
+@inline
+fn decode(b: [u8], i: u64) -> (u32, u64) {
+    let x = b[i].to_u32()
+    if x < 0xC0 { return (x, i + 1) }
+    let n: u64 = if x < 0xE0 { 2 } else if x < 0xF0 { 3 } else { 4 }
+    if i + n > b.len() { return (x, i + 1) }
+    let c = if n == 2 { x & 0x1F } else if n == 3 { x & 0x0F } else { x & 7 }
+    for k in 1..n { c = c << 6 | (b[i + k].to_u32() & 0x3F) }
+    (c, i + n)
+}
+
+@inline
+fn char_at(re: Re, b: [u8], i: u64) -> (u32, u64) { if re.bytes || b[i] < 128 { (b[i].to_u32(), i + 1) } else { decode(b, i) } }
+
+/// Where the character before `i` starts.
+@inline
+fn before(re: Re, b: [u8], i: u64) -> u64 {
+    let k = i - 1
+    if !re.bytes { while k > 0 && b[k] & 0xC0 == 0x80 { k -= 1 } }
+    k
+}
+
+/// Where the text goes on after the one character that `ins` takes at `i`, or `NONE`.
+@inline
+fn step(re: Re, ins: Ins, b: [u8], i: u64) -> u64 {
+    if i >= b.len() { return NONE }
+    match ins {
+        .Byte(c) => if b[i] == c { i + 1 } else { NONE }
+        .Any(all) => if !all && b[i] == '\n' { NONE } else { char_at(re, b, i).1 }
+        .Set(s) => {
+            let (c, next) = char_at(re, b, i)
+            if (if c < 256 { re.sets[s].low[c.to_u64()] } else { has(re, re.sets[s], c) }) { next } else { NONE }
+        }
+        .Folded { key: k, ascii } => { let (c, next) = char_at(re, b, i); if key(c, ascii) == k { next } else { NONE } }
+        .Char(want) => { let (c, next) = char_at(re, b, i); if c == want { next } else { NONE } }
+        _ => NONE
+    }
+}
+
+fn is_edge(re: Re, b: [u8], i: u64, ascii: bool) -> bool {
+    let left = i > 0 && is_word(re, char_at(re, b, before(re, b, i)).0, ascii)
+    let right = i < b.len() && is_word(re, char_at(re, b, i).0, ascii)
+    left != right
+}
+
+fn is_at(re: Re, spot: Spot, b: [u8], i: u64) -> bool {
+    match spot {
+        .Begin => i == 0
+        .BeginLine => i == 0 || b[i - 1] == '\n'
+        .End => i == b.len() || (i + 1 == b.len() && b[i] == '\n')
+        .EndLine => i == b.len() || b[i] == '\n'
+        .VeryEnd => i == b.len()
+        // Neither is anywhere in an empty text.
+        .Edge => b.len() > 0 && is_edge(re, b, i, false)
+        .Inside => b.len() > 0 && !is_edge(re, b, i, false)
+        .AsciiEdge => b.len() > 0 && is_edge(re, b, i, true)
+        .AsciiInside => b.len() > 0 && !is_edge(re, b, i, true)
+    }
+}
+
+/// Where the repeated text of group `from..to` ends at `at`, or `NONE`.
+fn repeated(re: Re, b: [u8], from: u64, to: u64, at: u64, fold: Fold) -> u64 {
+    let i = from
+    let j = at
+    while i < to {
+        if j >= b.len() { return NONE }
+        let (x, nx) = char_at(re, b, i)
+        let (y, ny) = char_at(re, b, j)
+        if x != y && (fold == .Exact || lower(x, fold == .Ascii) != lower(y, fold == .Ascii)) { return NONE }
+        i = nx
+        j = ny
+    }
+    j
+}
+
+/// Forgets the choices since `base`, but not how to undo what they set.
+fn Work.settle(mut w: Work, base: u64) {
+    let keep = base
+    for k in base..w.stack.len() {
+        let f = w.stack[k]
+        if f is .Save { .. } || f is .Count { .. } { w.stack[keep] = f; keep += 1 }
+    }
+    w.stack.truncate(keep)
+}
+
+fn Work.enter(mut w: Work, slot: u64, n: u64, last: u64) {
+    w.stack.push(.Count { slot, n: w.counts[slot], last: w.lasts[slot] })
+    w.counts[slot] = n
+    w.lasts[slot] = last
+}
+
+/// Matches from instruction `from` at `start` up to its `Done`: where it ends, or `NONE`. After
+/// `NONE`, all is as it was before.
+fn run(re: Re, b: [u8], from: u64, start: u64, mut w: Work) -> u64 fails { Endless } {
+    let base = w.stack.len()
+    let pc = from
+    let i = start
+    while true {
+        w.steps += 1
+        if w.steps > MAX_STEPS { fail Endless {} }
+        let ok = true
+        let ins = re.code[pc]
+        match ins {
+            .Byte(c) => if i < b.len() && b[i] == c { i += 1; pc += 1 } else { ok = false }
+            .Any(_) | .Set(_) | .Folded { .. } | .Char(_) => {
+                let next = step(re, ins, b, i)
+                if next == NONE { ok = false } else { i = next; pc += 1 }
+            }
+            .At(spot) => if is_at(re, spot, b, i) { pc += 1 } else { ok = false }
+            .Split(other) => { w.stack.push(.Try { pc: other, pos: i }); pc += 1 }
+            .Jump(to) => pc = to
+            .Save(slot) => { w.stack.push(.Save { slot, old: w.saves[slot] }); w.saves[slot] = i; pc += 1 }
+            .Rep { min, max, mode } => {
+                let one = re.code[pc + 1]
+                let want = if mode == .Lazy { min } else { max }
+                let n: u64 = 0
+                let floor = i
+                while n < want {
+                    let next = step(re, one, b, i)
+                    if next == NONE { break }
+                    i = next
+                    n += 1
+                    if n == min { floor = i }
+                }
+                w.steps += n
+                if n < min { ok = false } else {
+                    if mode == .Greedy && i > floor { w.stack.push(.Less { pc: pc + 2, floor, pos: i }) }
+                    if mode == .Lazy && max > min { w.stack.push(.More { pc: pc + 1, pos: i, left: if max == MANY { NONE } else { max - min } }) }
+                    pc += 2
+                }
+            }
+            .Start(slot) => { w.enter(slot, 0, NONE); pc += 1 }
+            .Loop { slot, min, max, lazy, out } => {
+                let n = w.counts[slot]
+                if n < min { w.enter(slot, n + 1, w.lasts[slot]); pc += 1 }
+                // A round that took nothing is the last one.
+                else if (max != MANY && n >= max) || w.lasts[slot] == i { pc = out }
+                else if lazy { w.stack.push(.Again { pc, pos: i }); pc = out }
+                else { w.stack.push(.Try { pc: out, pos: i }); w.enter(slot, n + 1, i); pc += 1 }
+            }
+            .Look { ahead, neg, width, next } => {
+                let at = i
+                let room = true
+                if !ahead { for _ in 0..width { if at == 0 { room = false; break }; at = before(re, b, at) } }
+                let depth = w.stack.len()
+                let hit = room && run(re, b, pc + 1, at, mut w)? != NONE
+                if hit && neg { w.undo(depth) } else if hit { w.settle(depth) }
+                if hit != neg { pc = next } else { ok = false }
+            }
+            .Atomic(next) => {
+                let depth = w.stack.len()
+                let end = run(re, b, pc + 1, i, mut w)?
+                if end == NONE { ok = false } else { w.settle(depth); i = end; pc = next }
+            }
+            .Ref { group, fold } => {
+                let lo = w.saves[group * 2 - 2]
+                let hi = w.saves[group * 2 - 1]
+                let end = if lo == NONE || hi == NONE || hi < lo { NONE } else { repeated(re, b, lo, hi, i, fold) }
+                if end == NONE { ok = false } else { i = end; pc += 1 }
+            }
+            .Cond { group, no } => {
+                let lo = w.saves[group * 2 - 2]
+                let hi = w.saves[group * 2 - 1]
+                pc = if lo == NONE || hi == NONE || hi < lo { no } else { pc + 1 }
+            }
+            .Never => ok = false
+            .Done => return i
+        }
+        if ok { continue }
+        // Take the newest choice that is left.
+        let found = false
+        while w.stack.len() > base {
+            let top = w.stack.len() - 1
+            match w.stack[top] {
+                .Try { pc: to, pos } => { w.stack.truncate(top); pc = to; i = pos; found = true }
+                .Save { slot, old } => { w.stack.truncate(top); w.saves[slot] = old }
+                .Count { slot, n, last } => { w.stack.truncate(top); w.counts[slot] = n; w.lasts[slot] = last }
+                .Less { pc: to, floor, pos } => {
+                    let q = before(re, b, pos)
+                    // Only places where the next character fits are worth a try.
+                    if re.code[to] is .Byte(c) { while q > floor && b[q] != c { q = before(re, b, q); w.steps += 1 } }
+                    if q > floor { w.stack[top] = .Less { pc: to, floor, pos: q } } else { w.stack.truncate(top) }
+                    pc = to
+                    i = q
+                    found = true
+                }
+                .More { pc: one, pos, left } => {
+                    w.stack.truncate(top)
+                    let next = step(re, re.code[one], b, pos)
+                    if next != NONE {
+                        if left > 1 { w.stack.push(.More { pc: one, pos: next, left: if left == NONE { NONE } else { left - 1 } }) }
+                        pc = one + 1
+                        i = next
+                        found = true
+                    }
+                }
+                .Again { pc: at, pos } => {
+                    w.stack.truncate(top)
+                    if re.code[at] is .Loop { slot, .. } { w.enter(slot, w.counts[slot] + 1, pos) }
+                    pc = at + 1
+                    i = pos
+                    found = true
+                }
+            }
+            if found { break }
+        }
+        if !found { return NONE }
+    }
+    NONE
+}
+
+/// Takes everything back that was set since `base`.
+fn Work.undo(mut w: Work, base: u64) {
+    while w.stack.len() > base {
+        let top = w.stack.len() - 1
+        match w.stack[top] {
+            .Save { slot, old } => w.saves[slot] = old
+            .Count { slot, n, last } => { w.counts[slot] = n; w.lasts[slot] = last }
+            _ => {}
+        }
+        w.stack.truncate(top)
+    }
+}
+
+/// Where the first match starts and ends.
+pub fn Re.search(re: Re, b: [u8], mut w: Work) -> Option<(u64, u64)> fails { Endless } {
+    if w.saves.len() != re.saves { w.saves = Vec.filled(re.saves, NONE) }
+    if w.counts.len() != re.loops { w.counts = Vec.filled(re.loops, 0); w.lasts = Vec.filled(re.loops, NONE) }
+    w.steps = 0
+    let some = re.first.len() > 0
+    let i: u64 = 0
+    while i <= b.len() {
+        if some {
+            while i < b.len() && !re.first[b[i].to_u64()] { i += 1 }
+            if i == b.len() || (re.fixed && i > 0) { return .None }
+        }
+        if re.bytes || i == b.len() || b[i] & 0xC0 != 0x80 {
+            let end = run(re, b, 0, i, mut w)?
+            if end != NONE { w.undo(0); return .Some((i, end)) }
+        }
+        if re.fixed { return .None }
+        i += 1
+    }
+    .None
+}

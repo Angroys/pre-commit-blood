@@ -1,0 +1,386 @@
+/// The folder of downloaded repositories, with pre-commit's own layout and database, so that both
+/// programs can share it.
+namespace precommit.store
+
+/// What most commands need to know.
+pub struct Shop {
+    pub setup: precommit.proc.Setup
+    /// The store's folder.
+    pub dir: str
+    pub readonly: bool
+    /// How many commands may run at once.
+    pub jobs: u64
+    /// The top folder of the user's repository.
+    pub cwd: str
+    /// Our own executable.
+    pub program: str
+}
+
+pub fn Shop.at(x: Shop, dir: str) -> Shop {
+    let y = x.clone()
+    y.dir = dir.clone()
+    y.readonly = false
+    y
+}
+
+const LOCK: str = ".lock"
+const REPOS: str = "CREATE TABLE repos (    repo TEXT NOT NULL,    ref TEXT NOT NULL,    path TEXT NOT NULL,    PRIMARY KEY (repo, ref));"
+const CONFIGS: str = "CREATE TABLE IF NOT EXISTS configs (   path TEXT NOT NULL,   PRIMARY KEY (path));"
+
+fn broken(e: bsqlite.Error, path: str) -> precommit.fault.Failure { precommit.fault.unexpected("OperationalError", "$path: $e") }
+
+/// `git` never reads the user's monitor for repositories that only we see.
+const QUIET: [str; 2] = ["-c", "core.useBuiltinFSMonitor=false"]
+
+/// Waits until no other process changes the store. Closing the answer lets the next one in.
+pub fn Shop.lock(x: Shop, guard: precommit.proc.Guard) -> std.os.Fd needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let path = std.path.join(x.dir, LOCK)
+    let fd = try { std.sys.Fs.open(path, .ReadWriteCreate)? } catch { e => fail precommit.fault.io(e) }
+    let told = false
+    let problem: Option<precommit.fault.Failure> = .None
+    loop {
+        try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; break } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if !told { x.setup.info("Locking pre-commit directory"); told = true }
+                std.sys.Clock.sleep(std.time.millis(50))
+                let signal = guard.signal()
+                if signal != 0 { problem = .Some(precommit.fault.stopped(signal)); break }
+            }
+            e => { problem = .Some(precommit.fault.io(e)); break }
+        }
+    }
+    if problem is .Some(p) { std.sys.Fs.close_quiet(move fd); fail p }
+    fd
+}
+
+/// Runs statements, each with its parameters, in one transaction.
+fn change(path: str, todo: Vec<(str, Vec<str>)>) needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail broken(e, path) }
+    let bad: Option<bsqlite.Error> = .None
+    try {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        for t in todo {
+            let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(p) for p in t.1]
+            if values.len() == 0 { let _ = db.exec(t.0)? } else { let _ = db.exec_params(t.0, values.view_of())? }
+        }
+        let _ = db.exec("COMMIT")?
+    } catch { e => bad = .Some(e) }
+    bsqlite.Database.close(move db)
+    if bad is .Some(e) { fail broken(e, path) }
+}
+
+fn ask(path: str, sql: str, params: Vec<str>) -> Vec<Vec<str>> needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    let db = try { bsqlite.Database.open(path)? } catch { e => fail broken(e, path) }
+    let bad: Option<bsqlite.Error> = .None
+    let out: Vec<Vec<str>> = []
+    try {
+        let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(p) for p in params]
+        let rows = db.query_params(sql, values.view_of())?
+        for r in 0..rows.len() {
+            let line: Vec<str> = []
+            for c in 0..rows.columns.len() {
+                line.push(if rows.cell(r, c) is .Some(v) && v is .Text(b) { std.text.from_utf8_lossy(b) } else { "" })
+            }
+            out.push(line)
+        }
+    } catch { e => bad = .Some(e) }
+    bsqlite.Database.close(move db)
+    if bad is .Some(e) { fail broken(e, path) }
+    out
+}
+
+/// A new name next to nothing else, as Python's `tempfile` makes them.
+fn fresh(dir: str, prefix: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let table = "abcdefghijklmnopqrstuvwxyz0123456789_"
+    let n = std.sys.Clock.now() ^ (std.sys.Clock.wall().ns.to_u64() << 7) ^ (std.sys.Process.pid().to_u64() << 40)
+    let bytes: [u8; 8] = [0; 8]
+    for i in 0..8 { bytes[i] = ((n >> (i * 8)) & 0xFF).to_u8() }
+    let digest = std.crypto.md5(bytes)
+    let out = prefix.clone()
+    for i in 0..8 {
+        let at = (digest[i] % 37).to_u64()
+        out.push(table[at..at + 1])
+    }
+    std.path.join(dir, out)
+}
+
+/// Makes a folder that only the user can read.
+pub fn new_folder(dir: str, prefix: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { precommit.fault.Failure } {
+    for _ in 0..100 {
+        let path = fresh(dir, prefix)
+        try { std.sys.Fs.create_dir_mode(path, 0o700)?; return path } catch {
+            std.sys.IoError { kind: .Exists, .. } => {}
+            e => fail precommit.fault.io(e)
+        }
+    }
+    fail precommit.fault.unexpected("FileExistsError", "No usable temporary directory name found")
+}
+
+pub fn temp(prefix: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { precommit.fault.Failure } {
+    let dir = new_folder(std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp", prefix)?
+    std.sys.Fs.resolve(dir) ?? dir
+}
+
+fn open_up(dir: str) needs { std.sys.Fs, precommit.native.Native } {
+    let _ = precommit.native.Native.chmod(std.bytes.of_str("$dir\0"), 0o700)
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.kind is .Dir { open_up(std.path.join(dir, e.name)) }
+    }
+}
+
+/// Deletes a folder, also when parts of it are read-only as in Go's module cache.
+pub fn remove(path: str) needs { std.sys.Fs, precommit.native.Native } fails { precommit.fault.Failure } {
+    try { std.sys.Fs.remove_tree(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {}
+        _ => {
+            open_up(path)
+            try { std.sys.Fs.remove_tree(path)? } catch {
+                std.sys.IoError { kind: .NotFound, .. } => {}
+                e => fail precommit.fault.io(e)
+            }
+        }
+    }
+}
+
+/// `remove`, where there is nothing left to do about a problem.
+pub fn sweep(path: str) needs { std.sys.Fs, precommit.native.Native } {
+    try { remove(path)? } catch { precommit.fault.Failure { .. } => {} }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Writes a file at once, without waiting for the disk: what is lost in a crash is installed again.
+pub fn put(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+pub fn write(path: str, text: str) needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    try { put(path, std.bytes.of_str(text))? } catch { e => fail precommit.fault.io(e) }
+}
+
+pub fn folder(path: str) needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { e => fail precommit.fault.io(e) }
+}
+
+/// Makes the store when it is not there.
+pub fn Shop.open(mut x: Shop, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let there = exists(x.dir)
+    x.readonly = there && !precommit.native.writable(x.dir)
+    if !there {
+        folder(x.dir)?
+        write(std.path.join(x.dir, "README"), "This directory is maintained by the pre-commit project.\nLearn more: https://github.com/pre-commit/pre-commit\n")?
+    }
+    let path = std.path.join(x.dir, "db.db")
+    if exists(path) { return }
+    let dir = x.dir.clone()
+    let fd = x.lock(guard)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !exists(path) { make_db(dir, path)? }
+}
+
+/// The database appears in one step, with its tables.
+fn make_db(dir: str, path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { precommit.fault.Failure } {
+    let new = fresh(dir, "tmp")
+    change(new, [(REPOS.clone(), []), (CONFIGS.clone(), [])])?
+    try { std.sys.Fs.rename(new, path)? } catch { e => fail precommit.fault.io(e) }
+}
+
+fn Shop.db(x: Shop) -> str { std.path.join(x.dir, "db.db") }
+
+/// The name of a repository together with extra packages for its environment.
+pub fn name_of(repo: str, deps: Vec<str>) -> str { if deps.len() > 0 { "$repo:${std.text.join(deps, ",")}" } else { repo.clone() } }
+
+fn Shop.find(x: Shop, repo: str, rev: str) -> str needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    let rows = ask(x.db(), "SELECT path FROM repos WHERE repo = ? AND ref = ?", [repo.clone(), rev.clone()])?
+    if rows.len() > 0 { rows[0][0].clone() } else { "" }
+}
+
+/// The folder of a repository at `rev`, which is downloaded, or for `local` made, the first time.
+fn Shop.repo(x: Shop, repo: str, rev: str, deps: Vec<str>, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let name = name_of(repo, deps)
+    let known = x.find(name, rev)?
+    if known.len() > 0 { return known }
+    let fd = x.lock(guard)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let dir = x.find(name, rev)?
+    if dir.len() == 0 { dir = x.add(repo, name, rev, guard)? }
+    dir
+}
+
+fn Shop.add(x: Shop, repo: str, name: str, rev: str, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } {
+    x.setup.info("Initializing environment for $name.")
+    let dir = new_folder(x.dir, "repo")?
+    try {
+        if repo == "local" { fill_local(dir)? } else { x.fill(dir, repo, rev, guard)? }
+        change(x.db(), [("INSERT INTO repos (repo, ref, path) VALUES (?, ?, ?)", [name.clone(), rev.clone(), dir.clone()])])?
+    } catch { e => { sweep(dir); fail e } }
+    let old = precommit.config.old_names(std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(dir, precommit.config.MANIFEST)) ?? []))
+    if old.len() > 0 {
+        x.setup.warn("repo `$repo` uses deprecated stage names (${std.text.join(old, ", ")}) which will be removed in a future version.  Hint: often `pre-commit autoupdate --repo ${precommit.words.quote(repo)}` will fix this.  if it does not -- consider reporting an issue to that repo.")
+    }
+    dir
+}
+
+/// The environment without what git sets for its hooks: it would point at the user's repository.
+pub fn without_git(s: precommit.proc.Setup) -> precommit.proc.Setup {
+    let kept: Vec<str> = ["GIT_EXEC_PATH", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSL_CAINFO", "GIT_SSL_NO_VERIFY", "GIT_CONFIG_COUNT", "GIT_HTTP_PROXY_AUTHMETHOD", "GIT_ALLOW_PROTOCOL", "GIT_ASKPASS"]
+    let out = s.clone()
+    out.env = []
+    for e in s.env {
+        let key = e[0..(e.find("=") ?? e.len())].clone()
+        if !key.starts_with("GIT_") || key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_") || kept.contains(key) { out.env.push(e.clone()) }
+    }
+    out
+}
+
+/// `git` with `args`, or the same without the user's file monitor.
+pub fn git(args: Vec<str>, quiet: bool) -> Vec<str> {
+    let out: Vec<str> = ["git"]
+    if quiet { for q in QUIET { out.push(q.clone()) } }
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+/// An empty repository at `path` that can fetch from `remote`.
+pub fn Shop.init_repo(x: Shop, path: str, remote: str, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let local = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(remote))?.kind is .Dir } catch { _ => false }
+    let from = if local && !remote.starts_with("/") { std.path.normalize(std.path.join(x.cwd, remote)) } else { remote.clone() }
+    let s = without_git(x.setup)
+    // Without the user's template, or its hooks could start us again.
+    let _ = s.must(git(["init", "--template=", path.clone()], true), "", guard)?
+    let _ = s.must(git(["remote", "add", "origin", from], true), path, guard)?
+}
+
+pub fn Shop.clone_repo(x: Shop, repo: str, rev: str, deps: Vec<str>, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } { x.repo(repo, rev, deps, guard)? }
+
+/// The repository behind `repo: local` hooks that need an environment: an empty package.
+pub fn Shop.make_local(x: Shop, deps: Vec<str>, guard: precommit.proc.Guard) -> str needs { precommit.native.World } fails { precommit.fault.Failure } { x.repo("local", "1", deps, guard)? }
+
+fn Shop.fill(x: Shop, dir: str, repo: str, rev: str, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    x.init_repo(dir, repo, guard)?
+    let s = without_git(x.setup)
+    let shallow: Vec<Vec<str>> = [
+        ["-c", "protocol.version=2", "fetch", "origin", rev.clone(), "--depth=1"]
+        ["checkout", "FETCH_HEAD"]
+        ["-c", "protocol.version=2", "submodule", "update", "--init", "--recursive", "--depth=1"]
+    ]
+    let ok = true
+    for args in shallow { if ok { ok = s.long(git(args, false), dir, guard)?.1.code == 0 } }
+    if ok { return }
+    // Not every server hands out single commits.
+    let whole: Vec<Vec<str>> = [["fetch", "origin", "--tags"], ["checkout", rev.clone()], ["submodule", "update", "--init", "--recursive"]]
+    for args in whole { let _ = s.must(git(args, false), dir, guard)? }
+}
+
+fn fill_local(dir: str) needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    folder(std.path.join(dir, "renv"))?
+    for f in precommit.template.files() { write(std.path.join(dir, f.0), f.1)? }
+}
+
+/// Remembers a configuration, so that `gc` keeps what it uses.
+pub fn Shop.mark_used(x: Shop, config: str) needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    if x.readonly || !exists(config) { return }
+    let path = std.sys.Fs.resolve(config) ?? config.clone()
+    let known = try { ask(x.db(), "SELECT path FROM configs WHERE path = ?", [path.clone()])?.len() > 0 } catch { precommit.fault.Failure { .. } => false }
+    if known { return }
+    change(x.db(), [(CONFIGS.clone(), []), ("INSERT OR IGNORE INTO configs VALUES (?)", [path])])?
+}
+
+/// Loads a configuration and prints its warnings.
+pub fn load(s: precommit.proc.Setup, path: str) -> precommit.config.Config needs { std.sys.Fs, std.sys.Stdio } fails { precommit.fault.Failure } {
+    try {
+        let c = precommit.config.load(path)?
+        for w in c.warnings { s.warn(w) }
+        c
+    } catch { precommit.config.Invalid { text, warnings, crash } => {
+        for w in warnings { s.warn(w) }
+        fail precommit.config.Invalid { text, warnings, crash }.failure("InvalidConfigError")
+    } }
+}
+
+pub fn manifest(dir: str) -> Vec<precommit.value.Value> needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    try { precommit.config.load_manifest(std.path.join(dir, precommit.config.MANIFEST))? } catch {
+        precommit.config.Invalid { text, warnings, crash } => fail precommit.config.Invalid { text, warnings, crash }.failure("InvalidManifestError")
+    }
+}
+
+/// `gc`: deletes repositories that no known configuration uses.
+pub fn Shop.gc(x: Shop, guard: precommit.proc.Guard) -> u8 needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let fd = x.lock(guard)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let removed = x.collect()?
+    precommit.proc.say("$removed repo(s) removed.")
+    0
+}
+
+/// Answers how many repositories went away.
+fn Shop.collect(x: Shop) -> u64 needs { precommit.native.World } fails { precommit.fault.Failure } {
+    change(x.db(), [(CONFIGS.clone(), [])])?
+    let repos = ask(x.db(), "SELECT repo, ref, path FROM repos", [])?
+    let used: Set<str> = Set.new()
+    let dead: Vec<(str, Vec<str>)> = []
+    for row in ask(x.db(), "SELECT path FROM configs", [])? {
+        let c = try { load(x.setup, row[0])? } catch { precommit.fault.Failure { .. } => { dead.push(("DELETE FROM configs WHERE path = ?", [row[0].clone()])); continue } }
+        for r in c.repos { mark(repos, r, mut used) }
+    }
+    let gone: Vec<str> = []
+    for r in repos {
+        if used.contains(key(r[0], r[1])) { continue }
+        dead.push(("DELETE FROM repos WHERE repo = ? and ref = ?", [r[0].clone(), r[1].clone()]))
+        gone.push(r[2].clone())
+    }
+    if dead.len() > 0 { change(x.db(), dead)? }
+    for path in gone { remove(path)? }
+    gone.len()
+}
+
+fn key(repo: str, rev: str) -> str { "$repo\n$rev" }
+
+fn mark(repos: Vec<Vec<str>>, r: precommit.config.Repo, mut used: Set<str>) needs { std.sys.Fs } {
+    if r.name == "meta" { return }
+    if r.name == "local" {
+        for h in r.hooks { let _ = used.insert(key(name_of("local", h.words("additional_dependencies")), "1")) }
+        return
+    }
+    for row in repos {
+        if row[0] != r.name || row[1] != r.rev { continue }
+        let offered = try { manifest(row[2])? } catch { precommit.fault.Failure { .. } => return }
+        let _ = used.insert(key(r.name, r.rev))
+        for h in r.hooks {
+            for m in offered {
+                if m.word("id") == h.word("id") { let _ = used.insert(key(name_of(r.name, m.merged(h).words("additional_dependencies")), r.rev)) }
+            }
+        }
+    }
+}
+
+/// `clean`: deletes the whole store.
+pub fn Shop.clean(x: Shop) -> u8 needs { precommit.native.World } fails { precommit.fault.Failure } {
+    // A killed run may have left the only copy of someone's changes in here.
+    for f in std.sys.Fs.list(x.dir) ?? [] {
+        let name = f.name.clone()
+        if !name.ends_with(precommit.stash.HELD) { continue }
+        let git_dir = std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(x.dir, name)) ?? []).trim()
+        let patch = std.path.join(x.dir, name[0..name.len() - precommit.stash.HELD.len()].clone())
+        if precommit.stash.left_over(git_dir) is .Some(left) && left.0 == patch {
+            fail precommit.fault.fatal("FatalError", "$patch holds unstaged changes of $git_dir that a run hid and has not put back.\nRun `pre-commit-blood restore` in that repository first.")
+        }
+    }
+    for dir in [x.dir.clone(), std.path.join(std.sys.Env.var("HOME") ?? "/", ".pre-commit")] {
+        if !exists(dir) { continue }
+        remove(dir)?
+        precommit.proc.say("Cleaned $dir.")
+    }
+    0
+}
+
+test "names of repositories" {
+    assert name_of("r", []) == "r" && name_of("r", ["a", "b==1"]) == "r:a,b==1"
+}
+
+test "git's own variables" {
+    let s = precommit.proc.Setup { env: ["A=1", "GIT_DIR=x", "GIT_SSH=y", "GIT_CONFIG_KEY_0=k"], color: false }
+    assert without_git(s).env == ["A=1", "GIT_SSH=y", "GIT_CONFIG_KEY_0=k"]
+}

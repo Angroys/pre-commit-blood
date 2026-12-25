@@ -1,0 +1,523 @@
+/// `.pre-commit-config.yaml` and `.pre-commit-hooks.yaml`: checks them in the order that
+/// pre-commit does, with the same messages, and fills in the defaults.
+namespace precommit.config
+
+pub const FILE: str = ".pre-commit-config.yaml"
+pub const MANIFEST: str = ".pre-commit-hooks.yaml"
+
+/// The pre-commit version whose configuration format this follows.
+pub const FOLLOWS: str = "4.7.0"
+
+const HOOK_TYPES: [str; 10] = ["commit-msg", "post-checkout", "post-commit", "post-merge", "post-rewrite", "pre-commit", "pre-merge-commit", "pre-push", "pre-rebase", "prepare-commit-msg"]
+const LANGUAGES: [str; 21] = ["conda", "coursier", "dart", "docker", "docker_image", "dotnet", "fail", "golang", "haskell", "julia", "lua", "node", "perl", "pygrep", "python", "r", "ruby", "rust", "swift", "unsupported", "unsupported_script"]
+
+pub fn hook_types() -> Vec<str> { [t.clone() for t in HOOK_TYPES] }
+
+pub fn stages() -> Vec<str> {
+    let out = hook_types()
+    out.push("manual")
+    out
+}
+
+pub struct Hook {
+    /// `local`, `meta` or the repository's address.
+    pub src: str
+    /// The folder of the hook's repository, where its environments are too.
+    pub prefix: str = ""
+    pub id: str
+    pub name: str
+    pub entry: str
+    pub language: str
+    pub alias: str
+    pub files: str
+    pub exclude: str
+    pub types: Vec<str>
+    pub types_or: Vec<str>
+    pub exclude_types: Vec<str>
+    pub dependencies: Vec<str>
+    pub args: Vec<str>
+    pub always_run: bool
+    pub fail_fast: bool
+    pub pass_filenames: bool
+    pub language_version: str
+    pub log_file: str
+    pub require_serial: bool
+    pub stages: Vec<str>
+    pub verbose: bool
+    pub extra_keys: Vec<str>
+}
+
+pub struct Repo {
+    pub name: str
+    pub rev: str
+    /// The hooks as they were written.
+    pub hooks: Vec<precommit.value.Value>
+}
+
+pub struct Config {
+    pub repos: Vec<Repo>
+    pub files: str
+    pub exclude: str
+    pub fail_fast: bool
+    pub install_types: Vec<str>
+    pub versions: Map<str, str>
+    pub stages: Vec<str>
+    pub warnings: Vec<str>
+}
+
+/// `text` is the whole message, with the path to the bad key; `warnings` came before it.
+/// `crash` names the Python error that ends pre-commit here without such a path.
+pub struct Invalid { pub text: str, pub warnings: Vec<str>, pub crash: str = "" }
+
+/// How a command that needs the file reports it.
+pub fn Invalid.failure(e: Invalid, kind: str) -> precommit.fault.Failure {
+    if e.crash.len() > 0 { precommit.fault.unexpected(e.crash, e.text) } else { precommit.fault.fatal(kind, e.text) }
+}
+
+/// A list or a map where Python looks a value up in a set.
+fn Walk.hashable(w: Walk, v: precommit.value.Value) fails { Invalid } {
+    if v is .List(_) || v is .Map(_) { fail Invalid { text: "unhashable type: '${v.type_name()}'", warnings: w.warnings.clone(), crash: "TypeError" } }
+}
+
+/// Where the check is, and the warnings so far.
+struct Walk { path: Vec<str>, warnings: Vec<str> }
+
+fn Walk.bad(w: Walk, msg: str) -> Invalid {
+    let out = "\n"
+    for p in w.path { out.push("==> $p\n") }
+    out.push("=====> $msg")
+    Invalid { text: out, warnings: w.warnings.clone() }
+}
+
+/// Reads `path`, which has to be a file.
+fn read(path: str, mut w: Walk) -> str needs { std.sys.Fs } fails { Invalid } {
+    let regular = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File } catch { _ => false }
+    if !regular { fail w.bad("$path is not a file") }
+    w.path.push("File $path")
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail w.bad(kind.message())
+        std.Malformed { .. } => fail w.bad("'utf-8' codec can't decode the file")
+    }
+}
+
+pub fn load(path: str) -> Config needs { std.sys.Fs } fails { Invalid } {
+    let w = Walk { path: [], warnings: [] }
+    let text = read(path, mut w)?
+    parse(text, move w)?
+}
+
+/// The hooks that a repository offers.
+pub fn load_manifest(path: str) -> Vec<precommit.value.Value> needs { std.sys.Fs } fails { Invalid } {
+    let w = Walk { path: [], warnings: [] }
+    let text = read(path, mut w)?
+    manifest(text, move w)?
+}
+
+fn manifest(text: str, move w: Walk) -> Vec<precommit.value.Value> fails { Invalid } {
+    let v = try { precommit.value.parse(text)? } catch { precommit.value.BadYaml { why } => fail w.bad(why) }
+    if v is .Map(_) { fail w.bad("\n=====> ${too_old("5")}") }
+    if !(v is .List(_)) { fail w.bad("Expected array but got '${v.type_name()}'") }
+    let items = v.items()
+    for h in items { w.hook(h, .Manifest)? }
+    items
+}
+
+fn too_old(want: str) -> str { "pre-commit version $want is required but version $FOLLOWS is installed.  Perhaps run `pip install --upgrade pre-commit`." }
+
+/// The old stage names that a manifest still uses, if it can be read.
+pub fn old_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = try { precommit.value.parse(text)? } catch { _ => return out }
+    for h in v.items() {
+        if h.word("id").len() == 0 { return [] }
+        for s in h.words("stages") { if modern(s) != s && !out.contains(s) { out.push(s.clone()) } }
+    }
+    out
+}
+
+fn parse(text: str, move w: Walk) -> Config fails { Invalid } {
+    let v = try { precommit.value.parse(text)? } catch { precommit.value.BadYaml { why } => fail w.bad(why) }
+    w.map(v, "Config")?
+    w.path.push("At Config()")
+    w.min_version(v)?
+    w.required(v, "repos")?
+    let repos = w.list(v, "repos")?
+    let checked: Vec<Repo> = []
+    w.path.push("At key: repos")
+    for repo in repos { checked.push(w.repo(repo)?) }
+    let _ = w.path.pop() ?? ""
+    let install_types = w.one_of(v, "default_install_hook_types", hook_types(), false)?
+    let versions: Map<str, str> = Map.new()
+    if v.at("default_language_version") is .Some(langs) {
+        w.path.push("At key: default_language_version")
+        w.map(langs, "DefaultLanguageVersion")?
+        w.path.push("At DefaultLanguageVersion()")
+        let known: Vec<str> = [l.clone() for l in LANGUAGES]
+        let extra = unknown_keys(langs, known)
+        if extra.len() > 0 { fail w.bad("Additional keys found: ${std.text.join(extra, ", ")}.  Only these keys are allowed: ${std.text.join(known, ", ")}") }
+        for l in LANGUAGES { versions.insert(l.clone(), w.text(langs, l, "default")?) }
+        let _ = w.path.pop() ?? ""
+        let _ = w.path.pop() ?? ""
+    }
+    let default_stages = w.stages(v, "default_stages")?
+    w.old_stages(v, "default_stages", "top-level `default_stages`")
+    let files = w.regex(v, "files", "")?
+    let exclude = w.regex(v, "exclude", "^$$")?
+    let fail_fast = w.flag(v, "fail_fast", false)?
+    let extra = unknown_keys(v, ["repos", "default_install_hook_types", "default_language_version", "default_stages", "files", "exclude", "fail_fast", "minimum_pre_commit_version", "ci"])
+    if extra.len() > 0 { w.warnings.push("Unexpected key(s) present at root: ${std.text.join(extra, ", ")}") }
+    for key in ["files", "exclude"] {
+        let s = w.text(v, key, "")?
+        if s.contains("/*") { w.warnings.push("The top-level '$key' field is a regex, not a glob -- matching '/*' probably isn't what you want here") }
+        for slash in [r"[\\/]", r"[\/]", r"[/\\]"] {
+            if s.contains(slash) { w.warnings.push("pre-commit normalizes the slashes in the top-level '$key' field to forward slashes, so you can use / instead of $slash") }
+        }
+    }
+    if v.at("ci") is .Some(ci) {
+        if !(ci is .Map(_)) { w.path.push("At key: ci"); fail w.bad("Expected dict got ${ci.type_name()}") }
+    }
+    Config {
+        repos: checked
+        files
+        exclude
+        fail_fast
+        install_types: if v.at("default_install_hook_types").is_some() { install_types } else { ["pre-commit"] }
+        versions
+        stages: if v.at("default_stages").is_some() { default_stages } else { stages() }
+        warnings: w.warnings.clone()
+    }
+}
+
+fn unknown_keys(v: precommit.value.Value, known: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Map(pairs) {
+        for p in pairs {
+            let name = p.key.plain()
+            if !(p.key is .Str(_)) || !known.contains(name) { out.push(name) }
+        }
+    }
+    out.sort()
+    out
+}
+
+fn modern(stage: str) -> str {
+    match stage {
+        "commit" => "pre-commit"
+        "merge-commit" => "pre-merge-commit"
+        "push" => "pre-push"
+        _ => stage.clone()
+    }
+}
+
+/// `--hook-stage` takes the old names too.
+pub fn stage(name: str) -> Option<str> {
+    let s = modern(name)
+    if stages().contains(s) { .Some(s) } else { .None }
+}
+
+fn Walk.map(w: Walk, v: precommit.value.Value, what: str) fails { Invalid } {
+    if !(v is .Map(_)) { fail w.bad("Expected a $what map but got a ${v.type_name()}") }
+}
+
+fn Walk.required(w: Walk, v: precommit.value.Value, key: str) fails { Invalid } {
+    if v.at(key).is_none() { fail w.bad("Missing required key: $key") }
+}
+
+fn Walk.at_key(w: Walk, key: str, msg: str) -> Invalid {
+    let inner = Walk { path: w.path.clone(), warnings: w.warnings.clone() }
+    inner.path.push("At key: $key")
+    inner.bad(msg)
+}
+
+fn Walk.text(w: Walk, v: precommit.value.Value, key: str, default: str) -> str fails { Invalid } {
+    match v.at(key) {
+        .None => default.clone()
+        .Some(x) => if x is .Str(s) { s.clone() } else { fail w.at_key(key, "Expected string got ${x.type_name()}") }
+    }
+}
+
+fn Walk.flag(w: Walk, v: precommit.value.Value, key: str, default: bool) -> bool fails { Invalid } {
+    match v.at(key) {
+        .None => default
+        .Some(x) => if x is .Bool(b) { b } else { fail w.at_key(key, "Expected bool got ${x.type_name()}") }
+    }
+}
+
+fn Walk.regex(w: Walk, v: precommit.value.Value, key: str, default: str) -> str fails { Invalid } {
+    let s = w.text(v, key, default)?
+    if s != default {
+        try { let _ = precommit.filter.compile(s)? } catch {
+            precommit.filter.BadRegex { .. } => fail w.at_key(key, "${precommit.value.repr(s)} is not a valid python regex")
+        }
+    }
+    s
+}
+
+fn Walk.list(w: Walk, v: precommit.value.Value, key: str) -> Vec<precommit.value.Value> fails { Invalid } {
+    match v.at(key) {
+        .None => []
+        .Some(x) => if x is .List(items) { items.clone() } else { fail w.at_key(key, "Expected array but got '${x.type_name()}'") }
+    }
+}
+
+/// A list of text, where `check` answers what is wrong with an item, or nothing.
+fn Walk.texts(w: Walk, v: precommit.value.Value, key: str, check: str -> str) -> Vec<str> fails { Invalid } {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for x in w.list(v, key)? {
+        let problem = if x is .Str(s) { let why = check(s); out.push(s.clone()); why } else { "Expected string got ${x.type_name()}" }
+        if problem.len() > 0 {
+            let inner = Walk { path: w.path.clone(), warnings: w.warnings.clone() }
+            inner.path.push("At key: $key")
+            fail inner.at_index(at, problem)
+        }
+        at += 1
+    }
+    out
+}
+
+fn Walk.at_index(mut w: Walk, i: u64, msg: str) -> Invalid {
+    w.path.push("At index $i")
+    w.bad(msg)
+}
+
+fn Walk.tags(w: Walk, v: precommit.value.Value, key: str) -> Vec<str> fails { Invalid } {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    for x in w.list(v, key)? {
+        w.hashable(x)?
+        if x is .Str(tag) && precommit.identify.is_known(tag) { out.push(tag.clone()) } else {
+            let inner = Walk { path: w.path.clone(), warnings: w.warnings.clone() }
+            inner.path.push("At key: $key")
+            fail inner.at_index(at, "Type tag ${x.repr()} is not recognized.  Try upgrading identify and pre-commit?")
+        }
+        at += 1
+    }
+    out
+}
+
+fn expected(allowed: Vec<str>, got: precommit.value.Value) -> str {
+    let names = allowed.clone()
+    names.sort()
+    "Expected one of ${std.text.join(names, ", ")} but got: ${got.repr()}"
+}
+
+/// A list of items out of `allowed`. With `old`, earlier names of stages count too.
+fn Walk.one_of(w: Walk, v: precommit.value.Value, key: str, allowed: Vec<str>, old: bool) -> Vec<str> fails { Invalid } {
+    let out: Vec<str> = []
+    let items = w.list(v, key)?
+    if old { for x in items { w.hashable(x)? } }
+    let at: u64 = 0
+    for x in items {
+        w.hashable(x)?
+        let name = if x is .Str(s) { if old { modern(s) } else { s.clone() } } else { "" }
+        if !allowed.contains(name) {
+            let inner = Walk { path: w.path.clone(), warnings: w.warnings.clone() }
+            inner.path.push("At key: $key")
+            fail inner.at_index(at, expected(allowed, if x is .Str(_) { .Str(name) } else { x.clone() }))
+        }
+        out.push(name)
+        at += 1
+    }
+    out
+}
+
+fn Walk.stages(w: Walk, v: precommit.value.Value, key: str) -> Vec<str> fails { Invalid } { w.one_of(v, key, stages(), true)? }
+
+fn Walk.old_stages(mut w: Walk, v: precommit.value.Value, key: str, what: str) {
+    let old: Vec<str> = []
+    if v.at(key) is .Some(x) && x is .List(items) {
+        for s in items { if s is .Str(name) && modern(name) != name { old.push(name.clone()) } }
+    }
+    if old.len() > 0 {
+        w.warnings.push("$what uses deprecated stage names (${std.text.join(old, ", ")}) which will be removed in a future version.  run: `pre-commit migrate-config` to automatically fix this.")
+    }
+}
+
+/// Python's `int(s)`; numbers that are too large count as very large.
+fn integer(s: str) -> Option<i64> {
+    let t = s.trim()
+    let negative = t.starts_with("-")
+    if negative || t.starts_with("+") { t = t[1..].clone() }
+    if t.len() == 0 { return .None }
+    let n: i64 = 0
+    let last: u8 = '_'
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '_' && last == '_' { return .None }
+        if c != '_' && (c < '0' || c > '9') { return .None }
+        if c != '_' && n < 100_000_000_000_000 { n = n * 10 + (c - '0').to_i64() }
+        last = c
+    }
+    if last == '_' { .None } else { .Some(if negative { 0 - n } else { n }) }
+}
+
+fn Walk.numbers(w: Walk, version: str) -> Vec<i64> fails { Invalid } {
+    let out: Vec<i64> = []
+    for part in version.split(".") {
+        let .Some(n) = integer(part) else { fail Invalid { text: "invalid literal for int() with base 10: ${precommit.value.repr(part)}", warnings: w.warnings.clone(), crash: "ValueError" } }
+        out.push(n)
+    }
+    out
+}
+
+fn Walk.min_version(w: Walk, v: precommit.value.Value) fails { Invalid } {
+    let key = "minimum_pre_commit_version"
+    let want = w.text(v, key, "0")?
+    let a = w.numbers(want)?
+    let b = w.numbers(FOLLOWS)?
+    for i in 0..a.len() {
+        let have = if i < b.len() { b[i] } else { 0 }
+        if a[i] < have { return }
+        if a[i] > have || i >= b.len() { fail w.at_key(key, too_old(want)) }
+    }
+}
+
+/// Which rules a hook has to follow.
+@derive(Copy, Eq)
+enum Rules { Manifest, Local, Meta, Remote }
+
+fn Walk.repo(mut w: Walk, v: precommit.value.Value) -> Repo fails { Invalid } {
+    w.map(v, "Repository")?
+    w.path.push("At Repository(repo=${label(v, "repo")})")
+    w.required(v, "repo")?
+    let repo = w.text(v, "repo", "")?
+    let ours = repo == "local" || repo == "meta"
+    w.required(v, "hooks")?
+    let items = w.list(v, "hooks")?
+    w.path.push("At key: hooks")
+    let rules: Rules = if repo == "local" { .Local } else if repo == "meta" { .Meta } else { .Remote }
+    for h in items { w.hook(h, rules)? }
+    let _ = w.path.pop() ?? ""
+    if ours {
+        if v.at("rev") is .Some(rev) { fail w.bad("Expected rev to be absent when repo is any of ('local', 'meta'), found rev: ${rev.repr()}") }
+    } else {
+        w.required(v, "rev")?
+        let rev = w.text(v, "rev", "")?
+        if !rev.contains(".") && !is_hash(rev) {
+            w.warnings.push("The 'rev' field of repo ${precommit.value.repr(repo)} appears to be a mutable reference (moving tag / branch).  Mutable references are never updated after first install and are not supported.  See https://pre-commit.com/#using-the-latest-version-for-a-repository for more details.  Hint: `pre-commit autoupdate` often fixes this.")
+        }
+    }
+    let extra = unknown_keys(v, ["repo", "rev", "hooks"])
+    if extra.len() > 0 { w.warnings.push("Unexpected key(s) present on $repo: ${std.text.join(extra, ", ")}") }
+    let _ = w.path.pop() ?? ""
+    Repo { name: repo, rev: v.word("rev"), hooks: items }
+}
+
+fn label(v: precommit.value.Value, key: str) -> str {
+    if v.at(key) is .Some(x) { x.repr() } else { "MISSING" }
+}
+
+fn is_hash(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    s.len() > 0
+}
+
+const META: [str; 3] = ["check-hooks-apply", "check-useless-excludes", "identity"]
+
+fn language_of(name: str) -> str {
+    match name { "system" => "unsupported", "script" => "unsupported_script", _ => name.clone() }
+}
+
+fn Walk.language(w: Walk, v: precommit.value.Value, allowed: Vec<str>, modernize: bool) fails { Invalid } {
+    let .Some(x) = v.at("language") else { return }
+    w.hashable(x)?
+    let l: precommit.value.Value = if modernize && x is .Str(s) { .Str(language_of(s)) } else { x.clone() }
+    if l is .Str(s) && allowed.contains(s) { return }
+    fail w.at_key("language", expected(allowed, l))
+}
+
+fn Walk.hook(mut w: Walk, v: precommit.value.Value, rules: Rules) fails { Invalid } {
+    w.map(v, "Hook")?
+    w.path.push("At Hook(id=${label(v, "id")})")
+    let whole = rules == .Local || rules == .Manifest
+    if whole { w.min_version(v)? }
+    w.required(v, "id")?
+    let id = w.text(v, "id", "")?
+    let languages: Vec<str> = [l.clone() for l in LANGUAGES]
+    if rules == .Meta {
+        let allowed: Vec<str> = [m.clone() for m in META]
+        if !allowed.contains(id) { fail w.at_key("id", expected(allowed, .Str(id))) }
+        w.language(v, ["unsupported"], false)?
+        if v.at("entry").is_some() { fail w.bad("'entry' cannot be overridden") }
+    }
+    if !whole { w.min_version(v)? }
+    for key in ["name", "entry"] {
+        if whole { w.required(v, key)? }
+        let _ = w.text(v, key, "")?
+    }
+    if whole {
+        w.required(v, "language")?
+        w.language(v, languages, true)?
+    }
+    let _ = w.text(v, "alias", "")?
+    let _ = w.regex(v, "files", "")?
+    let _ = w.regex(v, "exclude", "^$$")?
+    for key in ["types", "types_or", "exclude_types"] { let _ = w.tags(v, key)? }
+    for key in ["additional_dependencies", "args"] { let _ = w.texts(v, key, { _ => "" })? }
+    for key in ["always_run", "fail_fast", "pass_filenames"] { let _ = w.flag(v, key, false)? }
+    for key in ["description", "language_version", "log_file"] { let _ = w.text(v, key, "")? }
+    let _ = w.flag(v, "require_serial", false)?
+    if rules != .Remote { let _ = w.stages(v, "stages")? }
+    let _ = w.flag(v, "verbose", false)?
+    if rules == .Remote {
+        let _ = w.stages(v, "stages")?
+        w.language(v, languages, true)?
+    }
+    if rules != .Manifest {
+        for key in ["files", "exclude"] {
+            let s = w.text(v, key, "")?
+            if s.contains("/*") { w.warnings.push("The '$key' field in hook ${precommit.value.repr(id)} is a regex, not a glob -- matching '/*' probably isn't what you want here") }
+            for slash in [r"[\\/]", r"[\/]", r"[/\\]"] {
+                if s.contains(slash) { w.warnings.push("pre-commit normalizes slashes in the '$key' field in hook ${precommit.value.repr(id)} to forward slashes, so you can use / instead of $slash") }
+            }
+        }
+        w.old_stages(v, "stages", "hook id `$id`")
+    }
+    let _ = w.path.pop() ?? ""
+}
+
+fn flag(v: precommit.value.Value, key: str, default: bool) -> bool {
+    if v.at(key) is .Some(x) && x is .Bool(b) { b } else { default }
+}
+
+fn word_or(v: precommit.value.Value, key: str, default: str) -> str { if v.at(key).is_some() { v.word(key) } else { default.clone() } }
+
+/// A hook of a checked file, with the defaults filled in. For a hook of another repository, `v` is
+/// its manifest with the configuration on top.
+pub fn hook(v: precommit.value.Value, src: str) -> Hook {
+    let id = v.word("id")
+    let own_config = src == "meta" && id != "identity"
+    let name = match id {
+        "check-hooks-apply" if src == "meta" => "Check hooks apply to the repository"
+        "check-useless-excludes" if src == "meta" => "Check for useless excludes"
+        _ => id.clone()
+    }
+    Hook {
+        src: src.clone()
+        name: word_or(v, "name", name)
+        entry: v.word("entry")
+        language: language_of(word_or(v, "language", "unsupported"))
+        alias: v.word("alias")
+        files: word_or(v, "files", if own_config { r"^\.pre\-commit\-config\.yaml$" } else { "" })
+        exclude: word_or(v, "exclude", "^$$")
+        types: if v.at("types").is_some() { v.words("types") } else { ["file"] }
+        types_or: v.words("types_or")
+        exclude_types: v.words("exclude_types")
+        dependencies: v.words("additional_dependencies")
+        args: v.words("args")
+        always_run: flag(v, "always_run", false)
+        fail_fast: flag(v, "fail_fast", false)
+        pass_filenames: flag(v, "pass_filenames", true)
+        language_version: word_or(v, "language_version", "default")
+        log_file: v.word("log_file")
+        require_serial: flag(v, "require_serial", false)
+        stages: [modern(s) for s in v.words("stages")]
+        verbose: flag(v, "verbose", src == "meta" && id == "identity")
+        extra_keys: unknown_keys(v, ["id", "name", "entry", "language", "alias", "files", "exclude", "types", "types_or", "exclude_types", "additional_dependencies", "args", "always_run", "fail_fast", "pass_filenames", "description", "language_version", "log_file", "minimum_pre_commit_version", "require_serial", "stages", "verbose"])
+        id
+    }
+}

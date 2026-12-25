@@ -1,0 +1,456 @@
+/// Child processes, git and the terminal.
+namespace precommit.proc
+
+pub const RED: str = "\x1b[41m"
+pub const GREEN: str = "\x1b[42m"
+pub const YELLOW: str = "\x1b[43;30m"
+pub const TURQUOISE: str = "\x1b[46;30m"
+pub const SUBTLE: str = "\x1b[2m"
+
+/// The environment for children (`KEY=VALUE`) and how to print.
+pub struct Setup {
+    pub env: Vec<str>
+    pub color: bool
+    /// Messages go to stderr without a label, and only warnings, as in pre-commit's meta hooks.
+    pub bare: bool = false
+}
+
+pub fn environment() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for kv in std.sys.Env.vars() { out.push("${kv.0}=${kv.1}") }
+    out
+}
+
+pub fn Setup.set(mut s: Setup, key: str, val: str) {
+    let prefix = "$key="
+    for i in 0..s.env.len() {
+        if s.env[i].starts_with(prefix) { s.env[i] = "$prefix$val"; return }
+    }
+    s.env.push("$prefix$val")
+}
+
+pub fn Setup.unset(mut s: Setup, key: str) {
+    let prefix = "$key="
+    s.env = [e.clone() for e in s.env if !e.starts_with(prefix)]
+}
+
+pub fn Setup.get(s: Setup, key: str) -> Option<str> {
+    let prefix = "$key="
+    for e in s.env { if e.starts_with(prefix) { return .Some(e[prefix.len()..].clone()) } }
+    .None
+}
+
+/// The value, or nothing when it is unset.
+pub fn Setup.var(s: Setup, key: str) -> str { s.get(key) ?? "" }
+
+/// Puts `dirs` in front of `PATH`.
+pub fn Setup.path_first(mut s: Setup, dirs: Vec<str>) {
+    let old = s.var("PATH")
+    s.set("PATH", "${std.text.join(dirs, ":")}:$old")
+}
+
+pub fn Setup.paint(s: Setup, text: str, color: str) -> str {
+    if s.color && color.len() > 0 { "$color$text\x1b[m" } else { text.clone() }
+}
+
+/// Output that nobody reads any more must not end a run before the working tree is back.
+pub fn write(bytes: [u8]) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(bytes)? } catch { std.sys.IoError { .. } => {} }
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } { write(std.bytes.of_str("$text\n")) }
+
+pub fn Setup.info(s: Setup, text: str) needs { std.sys.Stdio } { if !s.bare { say("[INFO] $text") } }
+pub fn Setup.warn(s: Setup, text: str) needs { std.sys.Stdio } { if s.bare { std.sys.Stdio.eprintln(text) } else { say("${s.paint("[WARNING]", YELLOW)} $text") } }
+pub fn Setup.error(s: Setup, text: str) needs { std.sys.Stdio } { if s.bare { std.sys.Stdio.eprintln(text) } else { say("${s.paint("[ERROR]", RED)} $text") } }
+
+pub fn Setup.note(s: Setup, text: str) needs { std.sys.Stdio } { say(s.paint(text, SUBTLE)) }
+
+pub struct Done {
+    /// The exit status, or minus the signal's number.
+    pub code: i64
+    pub out: std.bytes.Bytes
+    pub err: std.bytes.Bytes
+}
+
+pub fn Done.text(d: Done) -> str { std.text.from_utf8_lossy(d.out) }
+
+pub fn code_of(e: std.sys.Exit) -> i64 {
+    match e {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 0 - number.to_i64()
+        .Unknown => 1
+    }
+}
+
+/// Python's `repr` of a tuple.
+pub fn tuple(argv: Vec<str>) -> str {
+    let parts: Vec<str> = [precommit.value.repr(a) for a in argv]
+    "(${std.text.join(parts, ", ")}${if argv.len() == 1 { "," } else { "" }})"
+}
+
+fn indented(b: [u8]) -> str {
+    let t = std.text.from_utf8_lossy(b)
+    if t.len() == 0 { return " (none)" }
+    let body = "\n    ${std.text.join(t.split("\n"), "\n    ")}"
+    let end = body.len()
+    while end > 0 && (body.byte(end - 1) == ' ' || (body.byte(end - 1) >= 9 && body.byte(end - 1) <= 13)) { end -= 1 }
+    body[0..end].clone()
+}
+
+/// A command that failed, described as pre-commit does.
+pub fn broken(argv: Vec<str>, d: Done) -> precommit.fault.Failure {
+    precommit.fault.unexpected("CalledProcessError", "command: ${tuple(argv)}\nreturn code: ${d.code}\nstdout:${indented(d.out)}\nstderr:${indented(d.err)}")
+}
+
+/// The first of `names` that is on PATH.
+pub fn Setup.which_of(s: Setup, names: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for n in names { if s.which(n) is .Some(p) { return .Some(p) } }
+    .None
+}
+
+/// Runs a command that may take long, like an installation. It shares our process group, so Ctrl-C
+/// reaches it, and a signal to us ends it.
+pub fn Setup.long(s: Setup, argv: Vec<str>, cwd: str, guard: Guard) -> (Vec<str>, Done) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let d = Done { code: 1, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }
+    let full = try { resolve(s, argv)? } catch { NoProgram { why } => { d.out.push_str(why); return (argv.clone(), d) } }
+    let signal: i32 = 0
+    try {
+        let c = command(full, s.env)
+        c.cwd = cwd.clone()
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+        let left: u64 = 2
+        let since: u64 = 0
+        while left > 0 {
+            if signal == 0 {
+                signal = guard.signal()
+                if signal != 0 { since = std.sys.Clock.now() }
+            } else if (std.sys.Clock.now() - since) / MS > PASS_ON_MS { break }
+            let got: u64 = try { if left == 2 { child.read_stdout_within(mut d.out, 50 * MS)? } else { child.read_stderr_within(mut d.err, 50 * MS)? } } catch {
+                std.sys.IoError { kind, .. } => if kind is .TimedOut { 1 } else { 0 }
+            }
+            if got == 0 { left -= 1 }
+        }
+        if signal != 0 {
+            try { std.sys.Process.kill(child.pid().to_u64(), signal)? } catch { _ => {} }
+            let _ = child.wait_within(1000 * MS) ?? .None
+            child.abort()
+        } else { d.code = code_of(child.close_exit()?) }
+    } catch { e => { d.code = 1; d.out.push_str("$e\n") } }
+    if signal == 0 { signal = guard.signal() }
+    if signal != 0 { fail precommit.fault.stopped(signal) }
+    (full, d)
+}
+
+/// Like `long`, for a command that has to work.
+pub fn Setup.must(s: Setup, argv: Vec<str>, cwd: str, guard: Guard) -> Done needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let (full, d) = s.long(argv, cwd, guard)?
+    if d.code != 0 { fail broken(full, d) }
+    d
+}
+
+fn command(argv: Vec<str>, env: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(argv[0])
+    c.args = argv.slice(1, argv.len())
+    c.env = .Some(env.clone())
+    c
+}
+
+/// Runs `argv` in a process group of its own, so that Ctrl-C in the terminal can't stop git
+/// halfway through the working tree. A program that can't start gives code 127.
+pub fn capture(argv: Vec<str>, env: Vec<str>, stdout: std.sys.Stream) -> Done needs { std.sys.Process } {
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let code: i64 = 127
+    try {
+        let opts = std.sys.SpawnOptions { stdin: .Null, stdout: stdout.clone(), stderr: .Capture, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_io(command(argv, env), opts)?
+        while (child.read_stdout_some(mut out) ?? 0) > 0 {}
+        while (child.read_stderr_some(mut err) ?? 0) > 0 {}
+        code = code_of(child.close_exit()?)
+    } catch { e => { err.push_str("$e") } }
+    Done { code, out, err }
+}
+
+pub fn Setup.git(s: Setup, args: Vec<str>) -> Done needs { std.sys.Process } {
+    let argv: Vec<str> = ["git"]
+    for a in args { argv.push(a.clone()) }
+    capture(argv, s.env, .Capture)
+}
+
+/// Runs `argv` on our own terminal and answers its code.
+pub fn Setup.show(s: Setup, argv: Vec<str>, cwd: str, stdin: Option<std.bytes.Bytes>) -> i64 needs { std.sys.Process } {
+    try {
+        let opts = std.sys.SpawnOptions { stdin: if stdin.is_some() { .Pipe } else { .Null }, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+        let c = command(argv, s.env)
+        c.cwd = cwd.clone()
+        let child = std.sys.spawn_io(c, opts)?
+        if stdin is .Some(bytes) {
+            // A hook may end without reading its input.
+            try { child.write_all(bytes)? } catch { std.sys.IoError { .. } => {} }
+            child.close_stdin()
+        }
+        code_of(child.close_exit()?)
+    } catch { std.sys.IoError { .. } => 127 }
+}
+
+/// NUL-separated names.
+pub fn names(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 {
+            if i > from { out.push(std.text.from_utf8_lossy(bytes[from..i])) }
+            from = i + 1
+        }
+    }
+    if from < bytes.len() { out.push(std.text.from_utf8_lossy(bytes[from..bytes.len()])) }
+    out
+}
+
+/// Bytes without the whitespace around them.
+pub fn trimmed(b: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && (b[from] == ' ' || (b[from] >= 9 && b[from] <= 13)) { from += 1 }
+    while to > from && (b[to - 1] == ' ' || (b[to - 1] >= 9 && b[to - 1] <= 13)) { to -= 1 }
+    b[from..to].to_vec()
+}
+
+/// Watches for the signals that would otherwise end us, and remembers the first.
+pub linear struct Guard { watcher: std.sys.SignalWatcher }
+
+pub fn Guard.open() -> Guard needs { std.sys.Signals } fails { std.sys.IoError } {
+    Guard { watcher: std.sys.Signals.open([.Int, .Term, .Hup, .Quit])? }
+}
+
+pub fn Guard.close(move g: Guard) needs { std.sys.Signals } {
+    let Guard { watcher } = move g
+    try { watcher.close()? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// The number of a signal that arrived, or 0.
+pub fn Guard.signal(g: Guard) -> i32 needs { std.sys.Signals } {
+    let got = try { std.sys.Signals.try_recv(g.watcher)? } catch { std.sys.IoError { .. } => .None }
+    if got is .Some(s) { s.number() } else { 0 }
+}
+
+pub struct Outcome {
+    pub code: i64
+    pub out: std.bytes.Bytes
+    /// The signal that stopped the run, or 0.
+    pub signal: i32
+}
+
+/// `tty` is our end of a pseudo-terminal, or -1.
+linear struct Slot { index: u64, child: std.sys.IoChild, eof: bool, tty: i32 }
+
+const MS: u64 = 1_000_000
+/// A stopped hook gets this long before the signal is passed on (Ctrl-C reaches it by itself), and
+/// then this long to clean up before it is killed.
+const PASS_ON_MS: u64 = 300
+const KILL_MS: u64 = 5000
+
+fn start(cmd: Vec<str>, s: Setup, cwd: str, index: u64, split: bool) -> Slot needs { precommit.native.World } fails { std.sys.IoError } {
+    let c = command(cmd, s.env)
+    c.cwd = cwd.clone()
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: if split { .Capture } else { .MergeStdout }, own_group: false, reset_sigpipe: true }
+    if !s.color || split { return Slot { index, child: std.sys.spawn_io(c, opts)?, eof: false, tty: -1 } }
+    // Tools only print colors on a terminal.
+    let .Some(t) = precommit.native.terminal() else { return Slot { index, child: std.sys.spawn_io(c, opts)?, eof: false, tty: -1 } }
+    opts.stdout = .File { path: t.path.clone(), append: true }
+    opts.stderr = .File { path: t.path.clone(), append: true }
+    try {
+        let child = std.sys.spawn_io(c, opts)?
+        let _ = precommit.native.Native.close(t.other)
+        Slot { index, child, eof: false, tty: t.fd }
+    } catch { e => {
+        let _ = precommit.native.Native.close(t.other)
+        let _ = precommit.native.Native.close(t.fd)
+        fail e
+    } }
+}
+
+/// Reads what a terminal has within `wait`: false at its end.
+fn from_tty(fd: i32, mut out: std.bytes.Bytes, wait: u64) -> bool needs { precommit.native.World } fails { std.sys.IoError } {
+    let batch = std.os.poll_batch(fd, std.os.POLLIN)
+    let ready = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), (wait / MS).to_i32())? } catch { _ => 0 }
+    if ready <= 0 { fail std.sys.IoError { path: "", kind: .TimedOut } }
+    let some: Vec<u8> = Vec.filled(4096, 0)
+    let n = precommit.native.Native.read(fd, mut some, 4096)
+    if n <= 0 { return false }
+    out.push_bytes(some[0..n.to_u64()])
+    true
+}
+
+fn Slot.end(move slot: Slot, stop: bool) needs { precommit.native.World } {
+    let Slot { index: _, child, eof: _, tty } = move slot
+    if stop { child.abort() } else { let _ = child.close_exit() ?? std.sys.Exit.Unknown }
+    if tty >= 0 { let _ = precommit.native.Native.close(tty) }
+}
+
+/// Runs commands, `width` at a time, and answers each one's result and the signal that stopped
+/// them, or 0. With `split`, errors are kept apart from the output.
+pub fn run_each(cmds: Vec<Vec<str>>, width: u64, s: Setup, cwd: str, split: bool, guard: Guard) -> (Vec<Done>, i32) needs { precommit.native.World } {
+    let done: Vec<Done> = []
+    for _ in cmds { done.push(Done { code: 0, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new() }) }
+    let active: Vec<Slot> = Vec.new_linear<Slot>()
+    let next: u64 = 0
+    let signal: i32 = 0
+    let since: u64 = 0
+    let passed_on = false
+    while next < cmds.len() || active.len() > 0 {
+        if signal == 0 {
+            signal = guard.signal()
+            if signal != 0 { since = std.sys.Clock.now(); next = cmds.len() }
+        }
+        while next < cmds.len() && active.len() < width {
+            try { active.push(start(cmds[next], s, cwd, next, split)?) } catch {
+                e => { done[next].out.push_str("$e\n"); done[next].code = 1 }
+            }
+            next += 1
+        }
+        if signal != 0 {
+            let waited = (std.sys.Clock.now() - since) / MS
+            if waited > KILL_MS {
+                break
+            }
+            if waited > PASS_ON_MS && !passed_on {
+                passed_on = true
+                for s in active { try { std.sys.Process.kill(s.child.pid().to_u64(), signal)? } catch { _ => {} } }
+            }
+        }
+        let progress = false
+        let i: u64 = 0
+        while i < active.len() {
+            // Only the first one waits, and only when no other may have something to say.
+            let wait = if active.len() == 1 { 50 * MS } else if i + 1 == active.len() && !progress { 2 * MS } else { 0 }
+            let finished = false
+            let at = active[i].index
+            if !active[i].eof {
+                try {
+                    let more = if active[i].tty >= 0 { from_tty(active[i].tty, mut done[at].out, wait)? } else { active[i].child.read_stdout_within(mut done[at].out, wait)? > 0 }
+                    if !more { active[i].eof = true }
+                    progress = true
+                } catch {
+                    std.sys.IoError { kind, .. } => { if !(kind is .TimedOut) { active[i].eof = true } }
+                }
+            } else {
+                let ended = try { active[i].child.wait_within(wait)? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+                if ended is .Some(e) {
+                    if split { while (active[i].child.read_stderr_some(mut done[at].err) ?? 0) > 0 {} }
+                    done[at].code = code_of(e)
+                    finished = true
+                    progress = true
+                }
+            }
+            if finished {
+                if active.try_remove(i) is .Some(slot) { slot.end(false) }
+            } else { i += 1 }
+        }
+    }
+    // Only a signal leaves any: these did not stop in time.
+    active.drain_with { move slot => slot.end(true) }
+    (done, signal)
+}
+
+/// Runs one hook's commands with their output in order. The worst code wins.
+pub fn run_all(cmds: Vec<Vec<str>>, width: u64, s: Setup, guard: Guard) -> Outcome needs { precommit.native.World } {
+    let (done, signal) = run_each(cmds, width, s, "", false, guard)
+    let out = std.bytes.Bytes.new()
+    let code: i64 = 0
+    for d in done {
+        out.push_bytes(d.out)
+        if size(d.code) > size(code) { code = d.code }
+    }
+    Outcome { code, out, signal }
+}
+
+fn size(x: i64) -> i64 { if x < 0 { 0 - x } else { x } }
+
+/// The longest command line, as pre-commit computes it.
+pub fn room(env: Vec<str>) -> u64 {
+    let used: u64 = 2048
+    for e in env { used += e.len() + 9 }
+    if used + 4096 > 1_048_576 { 4096 } else { std.num.min(1_048_576 - used, 131_072) }
+}
+
+pub struct TooLong { pub arg: str }
+
+/// Spreads `files` over commands: at least four each, enough commands to keep `width` busy.
+pub fn partition(cmd: Vec<str>, files: Vec<str>, width: u64, room: u64) -> Vec<Vec<str>> fails { TooLong } {
+    let most = std.num.max((files.len() + width - 1) / width, 4)
+    let base: u64 = 0
+    for c in cmd { base += c.len() + 1 }
+    let out: Vec<Vec<str>> = []
+    let cur = cmd.clone()
+    let len = base
+    for f in files {
+        if len + f.len() + 1 > room || cur.len() - cmd.len() >= most {
+            if cur.len() == cmd.len() { fail TooLong { arg: f.clone() } }
+            out.push(move cur)
+            cur = cmd.clone()
+            len = base
+            if len + f.len() + 1 > room { fail TooLong { arg: f.clone() } }
+        }
+        cur.push(f.clone())
+        len += f.len() + 1
+    }
+    out.push(move cur)
+    out
+}
+
+pub struct NoProgram { pub why: str }
+
+/// Looks a bare name up in `PATH`; a path is answered as it is.
+pub fn Setup.which(s: Setup, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.contains("/") { return .Some(std.path.normalize(name)) }
+    for dir in s.var("PATH").split(":") {
+        let path = if dir.len() == 0 { name.clone() } else { std.path.join(dir, name) }
+        let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { _ => continue }
+        if st.kind is .File && precommit.identify.executable(st) { return .Some(path) }
+    }
+    .None
+}
+
+fn find_program(s: Setup, name: str) -> str needs { std.sys.Fs } fails { NoProgram } {
+    if !name.contains("/") {
+        let .Some(path) = s.which(name) else { fail NoProgram { why: "Executable `$name` not found" } }
+        return path
+    }
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(name))? } catch { _ => fail NoProgram { why: "Executable `$name` not found" } }
+    if st.kind is .Dir { fail NoProgram { why: "Executable `$name` is a directory" } }
+    if !(st.kind is .File) { fail NoProgram { why: "Executable `$name` not found" } }
+    if !precommit.identify.executable(st) { fail NoProgram { why: "Executable `$name` is not executable" } }
+    name.clone()
+}
+
+/// Finds the program in the environment `s` and, for a script, its interpreter.
+pub fn resolve(s: Setup, cmd: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { NoProgram } {
+    let exe = find_program(s, cmd[0])?
+    let out = precommit.identify.shebang_of(exe)
+    out.push(move exe)
+    for i in 1..cmd.len() { out.push(cmd[i].clone()) }
+    out[0] = find_program(s, out[0])?
+    out
+}
+
+test "partitions" {
+    let files: Vec<str> = ["$i" for i in 0..10]
+    let parts = partition(["x"], files, 2, 1000)?
+    assert parts.len() == 2 && parts[0].len() == 6 && parts[1][5] == "9"
+    assert partition(["x"], files, 100, 1000)?.len() == 3
+    assert partition(["x"], [], 4, 1000)? == [["x"]]
+    assert partition(["x"], files, 1, 8)?.len() == 4
+    assert (try { let _ = partition(["x"], ["long name"], 1, 8)?; "" } catch { TooLong { arg } => arg }) == "long name"
+}
+
+test "NUL-separated names" {
+    assert names(b"a\0b c\0") == ["a", "b c"]
+    assert names(b"").len() == 0
+}
+
+test "trims bytes" {
+    assert trimmed(b" \n a b\r\n") == b"a b".to_vec()
+    assert trimmed(b"\n ").len() == 0
+}

@@ -1,0 +1,83 @@
+/// The hooks of a configuration, with what their repositories say about them.
+namespace precommit.hooks
+
+fn refuse(s: precommit.proc.Setup, text: str) -> precommit.fault.Failure needs { std.sys.Stdio } {
+    s.error(text)
+    precommit.fault.plain(1, "")
+}
+
+/// Fills in what the configuration decides, and refuses options that would have no effect.
+fn finish(x: precommit.store.Shop, move h: precommit.config.Hook, c: precommit.config.Config, mut memo: precommit.lang.Memo, guard: precommit.proc.Guard) -> precommit.config.Hook needs { precommit.native.World } fails { precommit.fault.Failure } {
+    if h.language_version == "default" { h.language_version = c.versions.get(h.language) ?? "default" }
+    if h.language_version == "default" { h.language_version = precommit.lang.default_version(x.setup, h.language, mut memo, guard)? }
+    if h.stages.len() == 0 { h.stages = c.stages.clone() }
+    if precommit.lang.folder(h.language).len() == 0 {
+        for bad in [if h.language_version != "default" { "language_version" } else { "" }, if h.dependencies.len() > 0 { "additional_dependencies" } else { "" }] {
+            if bad.len() > 0 { fail refuse(x.setup, "The hook `${h.id}` specifies `$bad` but is using language `${h.language}` which does not install an environment.  Perhaps you meant to use a specific language?") }
+        }
+    }
+    h
+}
+
+fn odd_keys(s: precommit.proc.Setup, h: precommit.config.Hook) needs { std.sys.Stdio } {
+    if h.extra_keys.len() > 0 { s.warn("Unexpected key(s) present on ${h.src} => ${h.id}: ${std.text.join(h.extra_keys, ", ")}") }
+}
+
+/// Every hook of `c`; downloads the repositories that are not in the store yet.
+pub fn all(x: precommit.store.Shop, c: precommit.config.Config, mut memo: precommit.lang.Memo, guard: precommit.proc.Guard) -> Vec<precommit.config.Hook> needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let out: Vec<precommit.config.Hook> = []
+    for r in c.repos {
+        if r.name == "local" || r.name == "meta" {
+            for v in r.hooks {
+                let h = precommit.config.hook(v, r.name)
+                h.prefix = if precommit.lang.folder(h.language).len() == 0 { x.cwd.clone() } else { x.make_local(h.dependencies, guard)? }
+                let ready = finish(x, move h, c, mut memo, guard)?
+                odd_keys(x.setup, ready)
+                out.push(move ready)
+            }
+            continue
+        }
+        let dir = x.clone_repo(r.name, r.rev, [], guard)?
+        let offered = precommit.store.manifest(dir)?
+        let known: Vec<str> = [m.word("id") for m in offered]
+        for v in r.hooks {
+            if !known.contains(v.word("id")) {
+                fail refuse(x.setup, "`${v.word("id")}` is not present in repository ${r.name}.  Typo? Perhaps it is introduced in a newer version?  Often `pre-commit autoupdate` fixes this.")
+            }
+        }
+        let ready: Vec<precommit.config.Hook> = []
+        for v in r.hooks {
+            // The last one wins when a manifest has an id twice.
+            let base: precommit.value.Value = .Null
+            for m in offered { if m.word("id") == v.word("id") { base = m.clone() } }
+            ready.push(finish(x, precommit.config.hook(base.merged(v), r.name), c, mut memo, guard)?)
+        }
+        for h in mut ready {
+            h.prefix = if h.dependencies.len() == 0 { dir.clone() } else { x.clone_repo(r.name, r.rev, h.dependencies, guard)? }
+            odd_keys(x.setup, h)
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+fn key(h: precommit.config.Hook) -> str { "${h.prefix}\n${h.language}\n${h.language_version}\n${std.text.join(h.dependencies, "\n")}" }
+
+fn missing(x: precommit.store.Shop, hooks: Vec<precommit.config.Hook>, mut memo: precommit.lang.Memo, guard: precommit.proc.Guard) -> Vec<precommit.config.Hook> needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<precommit.config.Hook> = []
+    for h in hooks {
+        if precommit.lang.folder(h.language).len() == 0 { continue }
+        if seen.insert(key(h)) && !precommit.lang.ready(x.setup, h, mut memo, guard)? { out.push(h.clone()) }
+    }
+    out
+}
+
+/// Installs the environments that are not there yet.
+pub fn install(x: precommit.store.Shop, hooks: Vec<precommit.config.Hook>, mut memo: precommit.lang.Memo, guard: precommit.proc.Guard) needs { precommit.native.World } fails { precommit.fault.Failure } {
+    if missing(x, hooks, mut memo, guard)?.len() == 0 { return }
+    let fd = x.lock(guard)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // Another process may have done it while we waited.
+    for h in missing(x, hooks, mut memo, guard)? { precommit.lang.install(x.setup, h, mut memo, guard)? }
+}

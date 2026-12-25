@@ -1,0 +1,366 @@
+/// `pre-commit-blood run`: picks files and hooks, runs them and reports as pre-commit does.
+namespace precommit.run
+
+/// Empty text means "not given".
+pub struct Options {
+    pub config: str = precommit.config.FILE
+    pub hook: str = ""
+    pub verbose: bool = false
+    pub all_files: bool = false
+    pub files: Vec<str> = []
+    pub show_diff: bool = false
+    pub fail_fast: bool = false
+    pub stage: str = "pre-commit"
+    pub remote_branch: str = ""
+    pub local_branch: str = ""
+    pub from_ref: str = ""
+    pub to_ref: str = ""
+    pub pre_rebase_upstream: str = ""
+    pub pre_rebase_branch: str = ""
+    pub commit_msg_filename: str = ""
+    pub message_source: str = ""
+    pub commit_object: str = ""
+    pub remote_name: str = ""
+    pub remote_url: str = ""
+    pub checkout_type: str = ""
+    pub squash_merge: str = ""
+    pub rewrite_command: str = ""
+}
+
+
+const NO_FILES: str = "(no files to check)"
+const CLOSE_TO: u64 = 80
+
+/// The widest line is `name...(no files to check)Skipped`.
+fn columns(hooks: Vec<precommit.config.Hook>) -> u64 {
+    let widest: u64 = 0
+    for h in hooks { widest = std.num.max(widest, precommit.words.width(h.name)) }
+    std.num.max(widest + 3 + NO_FILES.len() + 1 + "Skipped".len(), CLOSE_TO)
+}
+
+/// `name` and dots, leaving `after` columns and one more.
+fn dotted(name: str, cols: u64, after: u64) -> str {
+    let used = precommit.words.width(name) + after + 1
+    "$name${std.text.repeat(".", if cols > used { cols - used } else { 0 })}"
+}
+
+/// Seconds with at most two decimals, as Python prints `round(t, 2) or 0`.
+fn seconds(ns: u64) -> str {
+    let c = (ns + 5_000_000) / 10_000_000
+    if c == 0 { return "0" }
+    let hundredths = c % 100
+    if hundredths % 10 == 0 { "${c / 100}.${hundredths / 10}" }
+    else if hundredths < 10 { "${c / 100}.0$hundredths" }
+    else { "${c / 100}.$hundredths" }
+}
+
+pub struct File { name: str, stat: std.sys.Stat, tags: str }
+
+/// The files of a run and what is known about them.
+pub struct Files { all: Vec<File>, tables: Option<precommit.identify.Tables> }
+
+pub fn Files.new(names: Vec<str>, only: precommit.filter.Filter) -> Files needs { std.sys.Fs } fails { precommit.filter.BadRegex } {
+    let all: Vec<File> = []
+    for n in names {
+        if !only.keeps(n)? { continue }
+        let st = try { std.sys.Fs.lstat(n)? } catch { std.sys.IoError { .. } => continue }
+        all.push(File { name: n.clone(), stat: st, tags: "" })
+    }
+    Files { all, tables: .None }
+}
+
+fn plain_file(h: precommit.config.Hook) -> bool {
+    h.types.len() == 1 && h.types[0] == "file" && h.types_or.len() == 0 && h.exclude_types.len() == 0
+}
+
+pub fn Files.pick(mut f: Files, h: precommit.config.Hook) -> Vec<str> needs { std.sys.Fs } fails { precommit.filter.BadRegex, precommit.identify.Unreadable } {
+    let only = precommit.filter.Filter.new(h.files, h.exclude)?
+    let out: Vec<str> = []
+    let simple = plain_file(h)
+    for x in mut f.all {
+        if !only.keeps(x.name)? { continue }
+        if simple {
+            // `file` is anything but a directory, a link or a socket, and needs no look inside.
+            let kind = x.stat.mode & 0o170000
+            if kind != 0o040000 && kind != 0o120000 && kind != 0o140000 { out.push(x.name.clone()) }
+            continue
+        }
+        if x.tags.len() == 0 {
+            if f.tables.is_none() { f.tables = .Some(precommit.identify.Tables.new()) }
+            if f.tables is .Some(t) { x.tags = t.of(x.name, x.stat)? }
+        }
+        let ok = true
+        for t in h.types { if !precommit.identify.has(x.tags, t) { ok = false } }
+        for t in h.exclude_types { if precommit.identify.has(x.tags, t) { ok = false } }
+        if ok && h.types_or.len() > 0 {
+            ok = false
+            for t in h.types_or { if precommit.identify.has(x.tags, t) { ok = true } }
+        }
+        if ok { out.push(x.name.clone()) }
+    }
+    out
+}
+
+pub fn git_names(s: precommit.proc.Setup, args: Vec<str>) -> Vec<str> needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let done = s.git(args)
+    if done.code != 0 { fail precommit.proc.broken(precommit.words.both([s.which("git") ?? "git"], args), done) }
+    precommit.proc.names(done.out)
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Files that a merge touched: those named in MERGE_MSG as conflicted, and those that differ from
+/// both parents.
+fn conflicted(s: precommit.proc.Setup, git_dir: str) -> Vec<str> needs { precommit.native.World } fails { precommit.fault.Failure } {
+    s.info("Checking merge-conflict files only.")
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(git_dir, "MERGE_MSG")) ?? [])
+    for line in text.split("\n") {
+        if line.starts_with("\t") || line.starts_with("#\t") {
+            let name = (if line.starts_with("#") { line[1..].clone() } else { line.clone() }).trim()
+            if seen.insert(name.clone()) { out.push(name) }
+        }
+    }
+    let tree = s.git(["write-tree"]).text().trim()
+    for name in git_names(s, ["diff", "--name-only", "--no-ext-diff", "-z", "-m", tree, "HEAD", "MERGE_HEAD", "--"])? {
+        if seen.insert(name.clone()) { out.push(name.clone()) }
+    }
+    out
+}
+
+fn candidates(s: precommit.proc.Setup, o: Options, git_dir: str) -> Vec<str> needs { precommit.native.World } fails { precommit.fault.Failure } {
+    match o.stage {
+        "post-checkout" | "post-commit" | "post-merge" | "post-rewrite" | "pre-rebase" => return []
+        "prepare-commit-msg" | "commit-msg" => return [o.commit_msg_filename.clone()]
+        _ => {}
+    }
+    if o.from_ref.len() > 0 && o.to_ref.len() > 0 {
+        let three = s.git(["diff", "--name-only", "--no-ext-diff", "-z", "${o.from_ref}...${o.to_ref}"])
+        if three.code == 0 { return precommit.proc.names(three.out) }
+        return git_names(s, ["diff", "--name-only", "--no-ext-diff", "-z", "${o.from_ref}..${o.to_ref}"])?
+    }
+    if o.files.len() > 0 { return o.files.clone() }
+    if o.all_files { return git_names(s, ["ls-files", "-z", "--deduplicate"])? }
+    if exists(std.path.join(git_dir, "MERGE_MSG")) && exists(std.path.join(git_dir, "MERGE_HEAD")) { return conflicted(s, git_dir)? }
+    git_names(s, ["diff", "--staged", "--name-only", "--no-ext-diff", "-z", "--diff-filter=ACMRTUXB"])?
+}
+
+fn changes(s: precommit.proc.Setup) -> std.bytes.Bytes needs { precommit.native.World } {
+    s.git(["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules"]).out
+}
+
+/// Runs one hook's command over `files`.
+fn execute(x: precommit.store.Shop, s: precommit.proc.Setup, o: Options, h: precommit.config.Hook, files: Vec<str>, mut memo: precommit.lang.Memo, guard: precommit.proc.Guard) -> precommit.proc.Outcome needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let done = precommit.proc.Outcome { code: 1, out: std.bytes.Bytes.new(), signal: 0 }
+    if h.language == "fail" {
+        done.out.push_str("${h.entry}\n\n${std.text.join(files, "\n")}\n")
+        return done
+    }
+    if h.language == "pygrep" {
+        done.code = precommit.pygrep.run(h.args, h.entry, files, mut done.out)
+        return done
+    }
+    let ordered = if h.require_serial { files.clone() } else { precommit.words.shuffled(files) }
+    if h.src == "meta" && h.id == "identity" {
+        done.code = 0
+        let parts = precommit.proc.partition(["identity"], ordered, if h.require_serial { 1 } else { x.jobs }, precommit.proc.room(s.env)) ?? []
+        for part in parts { for n in precommit.words.both(h.args, part.slice(1, part.len())) { done.out.push_str("$n\n") } }
+        return done
+    }
+    let e = precommit.lang.patched(s, h, mut memo, guard)?
+    let cmd = if h.src == "meta" { precommit.words.both([x.program.clone(), "meta-hook", h.id.clone()], h.args) } else { precommit.lang.command(x, e, h, mut memo, guard)? }
+    let width = if h.require_serial { 1 } else { x.jobs }
+    try {
+        let argv = precommit.proc.resolve(e, cmd)?
+        let parts = precommit.proc.partition(argv, ordered, width, precommit.proc.room(e.env))?
+        return precommit.proc.run_all(parts, width, e, guard)
+    } catch {
+        precommit.proc.NoProgram { why } => done.out.push_str(why)
+        precommit.proc.TooLong { arg } => fail precommit.fault.unexpected("ArgumentTooLongError", arg)
+    }
+    done
+}
+
+struct Report { failed: bool, diff: std.bytes.Bytes }
+
+fn one(x: precommit.store.Shop, s: precommit.proc.Setup, o: Options, h: precommit.config.Hook, mut files: Files, skips: Vec<str>, cols: u64, before: std.bytes.Bytes, mut memo: precommit.lang.Memo, guard: precommit.proc.Guard) -> Report needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let names = try { files.pick(h)? } catch {
+        precommit.filter.BadRegex { why } => fail precommit.fault.unexpected("PatternError", "hook `${h.id}`: $why")
+        precommit.identify.Unreadable { path } => fail precommit.fault.unexpected("OSError", "cannot read $path")
+    }
+    let out: Vec<u8> = []
+    let code: i64 = 0
+    let changed = false
+    let took = ""
+    let after = before.clone()
+    if skips.contains(h.id) || (h.alias.len() > 0 && skips.contains(h.alias)) {
+        precommit.proc.say("${dotted(h.name, cols, 7)}${s.paint("Skipped", precommit.proc.YELLOW)}")
+    } else if names.len() == 0 && !h.always_run {
+        precommit.proc.say("${dotted(h.name, cols, NO_FILES.len() + 7)}$NO_FILES${s.paint("Skipped", precommit.proc.TURQUOISE)}")
+    } else {
+        // The name comes first, since the hook may take a while.
+        precommit.proc.write(std.bytes.of_str(dotted(h.name, cols, 6)))
+        let start = std.sys.Clock.now()
+        let done = execute(x, s, o, h, if h.pass_filenames { names } else { [] }, mut memo, guard)?
+        took = seconds(std.sys.Clock.now() - start)
+        let signal = if done.signal != 0 { done.signal } else { guard.signal() }
+        if signal != 0 {
+            precommit.proc.write(b"\n")
+            fail precommit.fault.stopped(signal)
+        }
+        out = precommit.proc.trimmed(done.out)
+        code = done.code
+        after = changes(s)
+        changed = !std.slice.eq(before.view_of(), after.view_of())
+        precommit.proc.say(if code != 0 || changed { s.paint("Failed", precommit.proc.RED) } else { s.paint("Passed", precommit.proc.GREEN) })
+    }
+    if o.verbose || h.verbose || code != 0 || changed {
+        s.note("- hook id: ${h.id}")
+        if (o.verbose || h.verbose) && took.len() > 0 { s.note("- duration: ${took}s") }
+        if code != 0 { s.note("- exit code: $code") }
+        if changed { s.note("- files were modified by this hook") }
+        if out.len() > 0 {
+            out.push('\n')
+            precommit.proc.write(b"\n")
+            precommit.proc.write(out)
+            if h.log_file.len() > 0 { append(h.log_file, out) }
+            precommit.proc.write(b"\n")
+        }
+    }
+    Report { failed: code != 0 || changed, diff: move after }
+}
+
+fn append(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        let bad: Option<std.sys.IoError> = .None
+        try { std.sys.Fs.write_all(fd, bytes)? } catch { e => { bad = .Some(e) } }
+        std.sys.Fs.close_quiet(move fd)
+        if bad is .Some(e) { fail e }
+    } catch { e => std.sys.Stdio.eprintln("cannot write the log file: $e") }
+}
+
+/// Runs the hooks in order. True when all passed.
+fn hooks(x: precommit.store.Shop, s: precommit.proc.Setup, o: Options, c: precommit.config.Config, chosen: Vec<precommit.config.Hook>, skips: Vec<str>, git_dir: str, mut memo: precommit.lang.Memo, guard: precommit.proc.Guard) -> bool needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let cols = columns(chosen)
+    let names = candidates(s, o, git_dir)?
+    let files = try { Files.new(names, precommit.filter.Filter.new(c.files, c.exclude)?)? } catch {
+        precommit.filter.BadRegex { why } => fail precommit.fault.unexpected("PatternError", "top-level files or exclude: $why")
+    }
+    let ok = true
+    let diff = changes(s)
+    for h in chosen {
+        let r = one(x, s, o, h, mut files, skips, cols, diff, mut memo, guard)?
+        diff = r.diff
+        if r.failed {
+            ok = false
+            if c.fail_fast || h.fail_fast || o.fail_fast { break }
+        }
+    }
+    if !ok && o.show_diff && diff.len() > 0 {
+        if o.all_files {
+            precommit.proc.say("pre-commit hook(s) made changes.\nIf you are seeing this message in CI, reproduce locally with: `pre-commit-blood run --all-files`.\nTo run `pre-commit-blood` as part of git workflow, use `pre-commit-blood install`.")
+        }
+        precommit.proc.say("All changes made by hooks:")
+        let _ = s.show(["git", "--no-pager", "diff", "--no-ext-diff", if s.color { "--color=always" } else { "--color=never" }], "", .None)
+    }
+    ok
+}
+
+/// What hooks can read about the event that started them.
+fn describe(mut s: precommit.proc.Setup, o: Options) {
+    let set = [
+        ("PRE_COMMIT_COMMIT_MSG_SOURCE", o.message_source.clone()), ("PRE_COMMIT_COMMIT_OBJECT_NAME", o.commit_object.clone())
+        ("PRE_COMMIT_CHECKOUT_TYPE", o.checkout_type.clone()), ("PRE_COMMIT_IS_SQUASH_MERGE", o.squash_merge.clone())
+        ("PRE_COMMIT_REWRITE_COMMAND", o.rewrite_command.clone())
+    ]
+    for kv in set { if kv.1.len() > 0 { s.set(kv.0, kv.1) } }
+    if o.from_ref.len() > 0 && o.to_ref.len() > 0 {
+        s.set("PRE_COMMIT_ORIGIN", o.from_ref)
+        s.set("PRE_COMMIT_SOURCE", o.to_ref)
+        s.set("PRE_COMMIT_FROM_REF", o.from_ref)
+        s.set("PRE_COMMIT_TO_REF", o.to_ref)
+    }
+    if o.pre_rebase_upstream.len() > 0 && o.pre_rebase_branch.len() > 0 {
+        s.set("PRE_COMMIT_PRE_REBASE_UPSTREAM", o.pre_rebase_upstream)
+        s.set("PRE_COMMIT_PRE_REBASE_BRANCH", o.pre_rebase_branch)
+    }
+    if o.remote_name.len() > 0 && o.remote_url.len() > 0 && o.remote_branch.len() > 0 && o.local_branch.len() > 0 {
+        s.set("PRE_COMMIT_LOCAL_BRANCH", o.local_branch)
+        s.set("PRE_COMMIT_REMOTE_BRANCH", o.remote_branch)
+        s.set("PRE_COMMIT_REMOTE_NAME", o.remote_name)
+        s.set("PRE_COMMIT_REMOTE_URL", o.remote_url)
+    }
+    s.set("PRE_COMMIT", "1")
+}
+
+/// Everything after the arguments. Runs in the repository's top folder. Hidden changes go to
+/// `patches`.
+pub fn run(x: precommit.store.Shop, o: Options, git_dir: str, patches: str, guard: precommit.proc.Guard) -> u8 needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let s = x.setup.clone()
+    let hide = !o.all_files && o.files.len() == 0
+    if hide && s.git(["ls-files", "--unmerged"]).out.len() > 0 { s.error("Unmerged files.  Resolve before committing."); return 1 }
+    if (o.from_ref.len() > 0) != (o.to_ref.len() > 0) { s.error("Specify both --from-ref and --to-ref."); return 1 }
+    if hide && s.git(["diff", "--quiet", "--no-ext-diff", o.config.clone()]).code == 1 {
+        s.error("Your pre-commit configuration is unstaged.\n`git add ${o.config}` to fix this.")
+        return 1
+    }
+    if (o.stage == "prepare-commit-msg" || o.stage == "commit-msg") && o.commit_msg_filename.len() == 0 {
+        s.error("`--commit-msg-filename` is required for `--hook-stage ${o.stage}`")
+        return 1
+    }
+    // Clearing the working tree must not start this hook again.
+    if o.stage == "post-checkout" && s.var("_PRE_COMMIT_SKIP_POST_CHECKOUT").len() > 0 { return 0 }
+    let nested = s.get("PRE_COMMIT").is_some()
+    let quiet = s.clone()
+    quiet.set("_PRE_COMMIT_SKIP_POST_CHECKOUT", "1")
+    describe(mut s, o)
+    let y = x.clone()
+    y.setup = s.clone()
+    let code: u8 = 0
+    let why: Option<precommit.fault.Failure> = .None
+    let stash: Option<precommit.stash.Stash> = .None
+    try {
+        if hide { stash = .Some(precommit.stash.hide(quiet, patches, git_dir, nested)?) }
+        code = chosen(y, s, o, git_dir, guard)?
+    } catch {
+        precommit.stash.Refused { why: refused } => why = .Some(precommit.fault.fatal("FatalError", refused))
+        precommit.fault.Failure { code: c, kind, text } => why = .Some(precommit.fault.Failure { code: c, kind, text })
+    }
+    if stash is .Some(st) { if !st.restore() && code == 0 { code = 1 } }
+    if why is .Some(f) { fail f }
+    // A signal can also arrive between two hooks or while files move.
+    let late = guard.signal()
+    if late != 0 { fail precommit.fault.stopped(late) }
+    code
+}
+
+/// Picks the hooks, sets up their environments and runs them.
+fn chosen(x: precommit.store.Shop, s: precommit.proc.Setup, o: Options, git_dir: str, guard: precommit.proc.Guard) -> u8 needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let c = precommit.store.load(s, o.config)?
+    let memo = precommit.lang.Memo.new()
+    let out: Vec<precommit.config.Hook> = []
+    for h in precommit.hooks.all(x, c, mut memo, guard)? {
+        if (o.hook.len() == 0 || h.id == o.hook || h.alias == o.hook) && h.stages.contains(o.stage) { out.push(h.clone()) }
+    }
+    if o.hook.len() > 0 && out.len() == 0 {
+        precommit.proc.say("No hook with id `${o.hook}` in stage `${o.stage}`")
+        return 1
+    }
+    let skips: Vec<str> = [w.trim() for w in s.var("SKIP").split(",") if w.trim().len() > 0]
+    let needed: Vec<precommit.config.Hook> = [h.clone() for h in out if !skips.contains(h.id) && !skips.contains(h.alias)]
+    precommit.hooks.install(x, needed, mut memo, guard)?
+    if hooks(x, s, o, c, out, skips, git_dir, mut memo, guard)? { 0 } else { 1 }
+}
+
+test "lines are as wide as pre-commit's" {
+    assert "${dotted("trim", 80, 6)}Passed".len() == 79
+    assert "${dotted("trim", 80, NO_FILES.len() + 7)}${NO_FILES}Skipped".len() == 79
+    assert dotted("中文", 20, 6) == "中文........."
+}
+
+test "durations print like Python floats" {
+    assert seconds(4_000_000) == "0" && seconds(10_000_000) == "0.01" && seconds(1_500_000_000) == "1.5"
+    assert seconds(2_000_000_000) == "2.0" && seconds(1_234_000_000) == "1.23"
+}

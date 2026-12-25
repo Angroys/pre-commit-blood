@@ -1,0 +1,50 @@
+/// What ends a command early, and how it is reported.
+namespace precommit.fault
+
+pub struct Failure {
+    pub code: u8
+    /// The name of the error; empty when `text` is all there is to say.
+    pub kind: str
+    pub text: str
+}
+
+/// The user can do something about it.
+pub fn fatal(kind: str, text: str) -> Failure { Failure { code: 1, kind: kind.clone(), text: text.clone() } }
+
+pub fn unexpected(kind: str, text: str) -> Failure { Failure { code: 3, kind: kind.clone(), text: text.clone() } }
+
+/// Ends with `code`; `text` may be empty.
+pub fn plain(code: u8, text: str) -> Failure { Failure { code, kind: "", text: text.clone() } }
+
+/// A file that could not be used, in Python's words.
+pub fn io(e: std.sys.IoError) -> Failure {
+    let (kind, number) = match e.kind {
+        .NotFound => ("FileNotFoundError", "2"), .Denied => ("PermissionError", "13"), .Exists => ("FileExistsError", "17")
+        .NotDir => ("NotADirectoryError", "20"), .IsDir => ("IsADirectoryError", "21"), .NotEmpty => ("OSError", "66")
+        _ => return unexpected("OSError", "$e")
+    }
+    unexpected(kind, "[Errno $number] ${e.kind.message()}${if e.path.len() > 0 { ": ${precommit.value.repr(e.path)}" } else { "" }}")
+}
+
+pub fn stopped(signal: i32) -> Failure {
+    if signal == 2 { return Failure { code: 130, kind: "KeyboardInterrupt", text: "" } }
+    plain(128 + signal.to_u8(), "Stopped by signal $signal")
+}
+
+/// Prints the failure, and writes the log file that a bug report needs.
+pub fn report(f: Failure, store: str, git_version: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, precommit.native.Native } {
+    if f.kind.len() == 0 {
+        if f.text.len() > 0 { precommit.proc.say(f.text) }
+        return f.code
+    }
+    let what = match f.code { 1 => "An error has occurred", 130 => "Interrupted (^C)", _ => "An unexpected error has occurred" }
+    let line = "$what: ${f.kind}: ${f.text}"
+    precommit.proc.say(line)
+    let path = std.path.join(store, "pre-commit.log")
+    let tick = "```"
+    let log = "### version information\n\n$tick\npre-commit version: ${precommit.config.FOLLOWS}\npre-commit-blood version: ${precommit.VERSION}\ngit --version: ${git_version.trim()}\n$tick\n\n### error information\n\n$tick\n$line\n$tick\n"
+    let wrote = precommit.native.writable(store) && (try { std.sys.Fs.write(path, std.bytes.of_str(log))?; true } catch { std.sys.IoError { .. } => false })
+    if wrote { precommit.proc.say("Check the log at $path") }
+    else { precommit.proc.say("Failed to write to log at $path"); precommit.proc.write(std.bytes.of_str(log)) }
+    f.code
+}

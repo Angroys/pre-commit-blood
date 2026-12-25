@@ -1,0 +1,7 @@
+.blood/
+/pre-commit-blood
+.env
+.env.*
+.DS_Store
+*.log
+.blood/

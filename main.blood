@@ -1,0 +1,220 @@
+/// pre-commit-blood: a framework for git hooks, compatible with pre-commit.
+namespace precommit
+
+const VERSION: str = "0.2.0"
+
+const SAMPLE: str = """
+# See https://pre-commit.com for more information
+# See https://pre-commit.com/hooks.html for more hooks
+repos:
+-   repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v3.2.0
+    hooks:
+    -   id: trailing-whitespace
+    -   id: end-of-file-fixer
+    -   id: check-yaml
+    -   id: check-added-large-files
+
+"""
+
+/// The repository around us.
+struct Place { root: str, git_dir: str, common_dir: str }
+
+fn absolute(base: str, path: str) -> str {
+    std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(base, path) })
+}
+
+fn find_repository(s: proc.Setup, cwd: str) -> Place needs { std.sys.Process } fails { fault.Failure } {
+    let done = s.git(["rev-parse", "--is-inside-git-dir", "--git-dir", "--git-common-dir", "--show-cdup"])
+    let l = done.text().split("\n")
+    if done.code != 0 || l.len() < 4 { fail fault.fatal("FatalError", "git failed. Is it installed, and are you in a Git repository directory?") }
+    if l[0] != "false" { fail fault.fatal("FatalError", "git toplevel unexpectedly empty! make sure you are not inside the `.git` directory of your repository.") }
+    Place { root: absolute(cwd, l[3]), git_dir: absolute(cwd, l[1]), common_dir: absolute(cwd, l[2]) }
+}
+
+/// A path as it looks from the top folder.
+fn moved(root: str, cwd: str, path: str) -> str { std.path.relative(root, absolute(cwd, path)) }
+
+/// Where downloads and patches go: pre-commit's own folder.
+fn store_dir(s: proc.Setup) -> str {
+    if s.var("PRE_COMMIT_HOME").len() > 0 { return s.var("PRE_COMMIT_HOME") }
+    if s.var("XDG_CACHE_HOME").len() > 0 { return std.path.join(s.var("XDG_CACHE_HOME"), "pre-commit") }
+    std.path.join(s.get("HOME") ?? "/tmp", ".cache/pre-commit")
+}
+
+fn colored(choice: str) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    choice == "always" || (choice != "never" && std.sys.Stdio.is_tty(2) && (std.sys.Env.var("TERM") ?? "") != "dumb")
+}
+
+fn jobs(s: proc.Setup) -> u64 needs { std.os.Libc } {
+    if s.get("PRE_COMMIT_NO_CONCURRENCY").is_some() { 1 } else if s.get("TRAVIS").is_some() { 2 } else { std.os.cpu_count() }
+}
+
+/// Checks files and prints what is wrong with them.
+fn validate(s: proc.Setup, names: Vec<str>, manifests: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { fault.Failure } {
+    let code: u8 = 0
+    for n in names {
+        try {
+            if manifests { let _ = config.load_manifest(n)? } else { for w in config.load(n)?.warnings { s.warn(w) } }
+        } catch { config.Invalid { text, warnings, crash } => {
+            for w in warnings { s.warn(w) }
+            if crash.len() > 0 { fail fault.unexpected(crash, text) }
+            proc.say(text)
+            code = 1
+        } }
+    }
+    code
+}
+
+/// `-t`, or what the configuration says.
+fn hook_types(s: proc.Setup, a: cli.Args) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if a.has("-t") { return a.values("-t") }
+    try {
+        let c = config.load(a.config())?
+        for w in c.warnings { s.warn(w) }
+        c.install_types
+    } catch { config.Invalid { warnings, .. } => { for w in warnings { s.warn(w) }; ["pre-commit"] } }
+}
+
+fn install_scripts(x: store.Shop, a: cli.Args, hooks_dir: str, overwrite: bool, skip_missing: bool) needs { native.World } fails { fault.Failure } {
+    try {
+        install.install(install.Request { hooks_dir: hooks_dir.clone(), program: x.program.clone(), config: a.config(), types: hook_types(x.setup, a), overwrite, skip_missing })?
+    } catch { e => fail fault.io(e) }
+}
+
+/// Runs `f` while signals are watched for, so that nothing is left half done.
+fn watched(f: proc.Guard -> Result<u8, fault.Failure>) -> u8 needs { native.World } fails { fault.Failure } {
+    let guard = try { proc.Guard.open()? } catch { e => fail fault.io(e) }
+    let r = f(guard)
+    // Stopped by a signal: the code must say so even when more of them arrive.
+    if r is .Err(e) && e.code > 128 { native.hold_signals() }
+    guard.close()
+    match r { .Ok(code) => code, .Err(e) => fail e }
+}
+
+fn set_up(x: store.Shop, path: str, guard: proc.Guard) -> u8 needs { native.World } fails { fault.Failure } {
+    let memo = lang.Memo.new()
+    let all = hooks.all(x, store.load(x.setup, path)?, mut memo, guard)?
+    hooks.install(x, all, mut memo, guard)?
+    0
+}
+
+/// Commands that work without a repository.
+fn anywhere(mut x: store.Shop, a: cli.Args) -> u8 needs { native.World } fails { fault.Failure } {
+    let s = x.setup.clone()
+    match a.command {
+        "sample-config" => { proc.write(std.bytes.of_str(SAMPLE)); 0 }
+        "validate-config" => validate(s, a.words, false)?
+        "validate-manifest" => validate(s, a.words, true)?
+        "hazmat" => {
+            if a.words.len() == 0 { fail fault.unexpected("AttributeError", "'Namespace' object has no attribute 'cmd'") }
+            hazmat.run(s, a.words[0], if a.words.len() > 1 { a.words[1].clone() } else { "" }, a.rest)?
+        }
+        "clean" => { watched({ g => try { .Ok({ x.open(g)?; 0 }) } catch { e => .Err(e) } })?; x.clean()? }
+        "gc" => watched({ g => try { .Ok({ x.open(g)?; x.gc(g)? }) } catch { e => .Err(e) } })?
+        _ => {
+            let dir = a.words[0].clone()
+            install_scripts(x, a, std.path.join(dir, "hooks"), true, !a.has("--no-allow-missing-config"))?
+            let set = s.git(["config", "init.templateDir"])
+            let path = set.text().trim()
+            if path == "~" || path.starts_with("~/") { path = "${s.var("HOME")}${path[1..]}" }
+            let dest = std.sys.Fs.resolve(dir) ?? absolute(x.cwd, dir)
+            if set.code != 0 || (std.sys.Fs.resolve(path) ?? absolute(x.cwd, path)) != dest {
+                s.warn("`init.templateDir` not set to the target directory")
+                s.warn("maybe `git config --global init.templateDir $dest`?")
+            }
+            0
+        }
+    }
+}
+
+fn run_options(a: cli.Args, path: str) -> run.Options {
+    run.Options {
+        config: path.clone(), hook: "", verbose: a.has("--verbose"), all_files: a.has("--all-files"), files: a.values("--files"), show_diff: a.has("--show-diff-on-failure")
+        fail_fast: a.has("--fail-fast"), stage: if a.has("--hook-stage") { a.value("--hook-stage") } else { "pre-commit" }
+        remote_branch: a.value("--remote-branch"), local_branch: a.value("--local-branch"), from_ref: a.value("--from-ref"), to_ref: a.value("--to-ref")
+        pre_rebase_upstream: a.value("--pre-rebase-upstream"), pre_rebase_branch: a.value("--pre-rebase-branch"), commit_msg_filename: a.value("--commit-msg-filename")
+        message_source: a.value("--prepare-commit-message-source"), commit_object: a.value("--commit-object-name"), remote_name: a.value("--remote-name")
+        remote_url: a.value("--remote-url"), checkout_type: a.value("--checkout-type"), squash_merge: a.value("--is-squash-merge"), rewrite_command: a.value("--rewrite-command")
+    }
+}
+
+/// Commands for the repository that we are in.
+fn inside(mut x: store.Shop, a: cli.Args) -> u8 needs { native.World } fails { fault.Failure } {
+    let s = x.setup.clone()
+    let cwd = x.cwd.clone()
+    let place = find_repository(s, cwd)?
+    // Hooks run in the top folder, so every path has to be read from there.
+    let path = a.config()
+    if store.exists(path) { path = moved(place.root, cwd, path) }
+    let o = run_options(a, path)
+    o.files = [moved(place.root, cwd, f) for f in o.files]
+    if o.commit_msg_filename.len() > 0 { o.commit_msg_filename = moved(place.root, cwd, o.commit_msg_filename) }
+    let repo = if a.command == "try-repo" { a.words[0].clone() } else { "" }
+    if repo.len() > 0 && store.exists(repo) { repo = moved(place.root, cwd, repo) }
+    if !native.enter(place.root) { fail fault.unexpected("OSError", "Cannot enter ${place.root}") }
+    x.cwd = place.root.clone()
+    let b = a.with_config(path)
+    let shown = std.path.join(std.path.relative(place.root, place.common_dir), "hooks")
+    let hooks_dir = if shown.starts_with("../") { std.path.join(place.common_dir, "hooks") } else { shown }
+    if a.command != "restore" { let _ = watched({ g => try { .Ok({ x.open(g)?; x.mark_used(path)?; 0 }) } catch { e => .Err(e) } })? }
+    match a.command {
+        "autoupdate" => watched({ g => try { .Ok({ update.run(x, update.Options { config: path.clone(), tags_only: !a.has("--bleeding-edge"), freeze: a.has("--freeze"), repos: a.values("--repo"), jobs: if a.has("-j") { std.num.parse_u64(a.value("-j").trim()) ?? 1 } else { 1 } }, g)? }) } catch { e => .Err(e) } })?
+        "migrate-config" => migrate.run(path, false)?
+        "install" => {
+            if s.git(["config", "core.hooksPath"]).text().trim().len() > 0 {
+                s.error("Cowardly refusing to install hooks with `core.hooksPath` set.\nhint: `git config --unset-all core.hooksPath`")
+                return 1
+            }
+            install_scripts(x, b, hooks_dir, a.has("-f"), a.has("--allow-missing-config"))?
+            if a.has("--install-hooks") { watched({ g => try { .Ok({ set_up(x, path, g)? }) } catch { e => .Err(e) } })? } else { 0 }
+        }
+        "install-hooks" => watched({ g => try { .Ok({ set_up(x, path, g)? }) } catch { e => .Err(e) } })?
+        "uninstall" => { try { install.uninstall(hooks_dir, hook_types(s, b))? } catch { e => fail fault.io(e) }; 0 }
+        "restore" => {
+            let done = stash.recover(s, place.git_dir)
+            proc.say(done.1)
+            if done.0 { 0 } else { 1 }
+        }
+        "hook-impl" => impl.run(x, impl.Request { hook_type: a.value("--hook-type"), hook_dir: a.value("--hook-dir"), config: path, skip_missing: a.has("--skip-on-missing-config"), args: a.rest.clone() }, place.git_dir)?
+        "meta-hook" => watched({ g => try { .Ok({ meta.run(x, a.words, g)? }) } catch { e => .Err(e) } })?
+        "try-repo" => {
+            if a.words.len() > 1 { o.hook = a.words[1].clone() }
+            watched({ g => try { .Ok({ tryrepo.run(x, repo, a.value("--ref"), o, place.git_dir, g)? }) } catch { e => .Err(e) } })?
+        }
+        _ => {
+            if a.words.len() > 0 { o.hook = a.words[0].clone() }
+            watched({ g => try { .Ok({ run.run(x, o, place.git_dir, x.dir, g)? }) } catch { e => .Err(e) } })?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, native.Native } {
+        let a = try { cli.parse(std.os.args(), std.sys.Env.var("PRE_COMMIT_COLOR") ?? "auto")? } catch { cli.Exit { code, out, err } => {
+            proc.write(std.bytes.of_str(out))
+            if err.len() > 0 { std.sys.Stdio.write_err_bytes(std.bytes.of_str(err)) ?? () }
+            return code
+        } }
+        let s = proc.Setup { env: proc.environment(), color: colored(a.color), bare: a.command == "meta-hook" }
+        // They send Python's own tools to the wrong place.
+        s.unset("__PYVENV_LAUNCHER__")
+        s.unset("PYTHONEXECUTABLE")
+        let cwd = std.sys.Fs.resolve(".") ?? "."
+        let dir = absolute(cwd, store_dir(s))
+        let x = store.Shop { setup: s, dir: std.sys.Fs.resolve(dir) ?? dir, readonly: false, jobs: 1, cwd, program: std.sys.Process.self_path() ?? "pre-commit-blood" }
+        x.jobs = jobs(x.setup)
+        let alone: Vec<str> = ["clean", "gc", "hazmat", "init-templatedir", "sample-config", "validate-config", "validate-manifest"]
+        try { if alone.contains(a.command) { anywhere(mut x, a)? } else { inside(mut x, a)? } } catch { fault.Failure { code, kind, text } => {
+            let f = fault.Failure { code, kind, text }
+            // Without a kind it is a plain message, for stderr.
+            if f.kind.len() == 0 { if f.text.len() > 0 { std.sys.Stdio.eprintln(f.text) }; return f.code }
+            std.sys.Fs.make_dir_all(x.dir) ?? ()
+            fault.report(f, x.dir, x.setup.git(["--version"]).text())
+        } }
+    }
+}
+
+test "paths from the top folder" {
+    assert moved("/r", "/r/sub", "../a.py") == "a.py" && moved("/r", "/r/sub", "b") == "sub/b"
+}

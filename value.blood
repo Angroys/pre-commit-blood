@@ -1,0 +1,488 @@
+/// A YAML document as PyYAML reads it: YAML 1.1 scalars (`yes` is true), merge keys, last key wins.
+namespace precommit.value
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(str)
+    Float(str)
+    Date(str)
+    Str(str)
+    List(Vec<Value>)
+    Map(Vec<Pair>)
+}
+
+pub struct Pair {
+    pub key: Value
+    pub val: Value
+}
+
+pub struct BadYaml { pub why: str }
+
+pub fn parse(text: str) -> Value fails { BadYaml } {
+    try { return strict(text)? } catch { BadYaml { why } => {
+        // Lists like `[` ... `]` may end in the first column for libyaml, but not for this parser.
+        let (wide, pads) = padded(text)
+        if pads.len() == 0 { fail BadYaml { why } }
+        try { strict(wide)? } catch { BadYaml { .. } => fail BadYaml { why } }
+    } }
+}
+
+/// The text with the lines inside of `[]` and `{}` moved to the right, and where how many spaces
+/// went in.
+pub fn padded(text: str) -> (str, Vec<(u64, u64)>) {
+    let out = ""
+    let pads: Vec<(u64, u64)> = []
+    let depth: u64 = 0
+    let width: u64 = 0
+    let quote: u8 = 0
+    // Lines further right than this belong to a block of text.
+    let block: Option<u64> = .None
+    for line in text.split("\n") {
+        if out.len() > 0 { out.push("\n") }
+        let first: u64 = 0
+        while first < line.len() && line.byte(first) == ' ' { first += 1 }
+        if block is .Some(edge) {
+            if first > edge || first == line.len() { out.push(line); continue }
+            block = .None
+        }
+        if depth > 0 && first < line.len() {
+            pads.push((out.len(), width))
+            out.push(std.text.repeat(" ", width))
+        }
+        out.push(line)
+        if depth == 0 {
+            while first < line.len() && (line.byte(first) == ' ' || line.byte(first) == '-') { first += 1 }
+            width = first + 1
+        }
+        // A quote or bracket means something only where a value starts.
+        let start = true
+        let i: u64 = 0
+        while i < line.len() {
+            let c = line.byte(i)
+            i += 1
+            if quote != 0 {
+                if quote == '"' && c == '\\' { i += 1 } else if c == quote { quote = 0 }
+                continue
+            }
+            if c == '#' && (i == 1 || line.byte(i - 2) == ' ') { break }
+            if start && (c == '"' || c == '\'') { quote = c; start = false; continue }
+            if start && (c == '[' || c == '{') { depth += 1; continue }
+            if depth > 0 && (c == ']' || c == '}') { depth -= 1; start = false; continue }
+            if start && depth == 0 && (c == '|' || c == '>') { block = .Some(width - 1); break }
+            if depth > 0 && (c == ',' || c == ':') { start = true; continue }
+            if c == ' ' { if i >= 2 && (line.byte(i - 2) == ':' || line.byte(i - 2) == '-') { start = true }; continue }
+            if !(c == '-' && start) { start = false }
+        }
+    }
+    (out, pads)
+}
+
+fn strict(text: str) -> Value fails { BadYaml } {
+    let doc = try { yaml.parse_all(text)? } catch {
+        yaml.Error { line, col, msg, .. } => fail BadYaml { why: "$msg\n  line $line, column $col" }
+    }
+    if doc.doc_count() > 1 { fail BadYaml { why: "expected a single document in the stream" } }
+    let .Some(root) = doc.doc_root(0) else { return .Null }
+    build(doc, root, 0)?
+}
+
+const MAX_DEPTH: u64 = 100
+
+fn build(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> Value fails { BadYaml } {
+    if depth > MAX_DEPTH { fail BadYaml { why: "nested too deeply" } }
+    match doc.kind(id) {
+        .Doc => .Null
+        .Alias => {
+            let .Some(target) = doc.resolve(id) else { fail BadYaml { why: "found undefined alias" } }
+            build(doc, target, depth + 1)?
+        }
+        .Seq => {
+            let items: Vec<Value> = []
+            let at = doc.first_child(id)
+            while at is .Some(child) {
+                items.push(build(doc, child, depth + 1)?)
+                at = doc.next_child(id, child)
+            }
+            .List(items)
+        }
+        .Map => {
+            let pairs: Vec<Pair> = []
+            let merged: Vec<Pair> = []
+            let at = doc.first_child(id)
+            while at is .Some(k) {
+                let .Some(v) = doc.next_child(id, k) else { break }
+                let plain = doc.kind(k) is .Scalar && doc.scalar_style(k) is .Plain
+                let val = build(doc, v, depth + 1)?
+                if plain && (doc.as_str(k) ?? "") == "<<" {
+                    merge(mut merged, val)?
+                } else {
+                    let key: Value = if plain && (doc.as_str(k) ?? "") == "=" { .Str("=") } else { build(doc, k, depth + 1)? }
+                    // PyYAML's words for a key that Python cannot hash.
+                    if key is .List(_) || key is .Map(_) { fail BadYaml { why: "while constructing a mapping\nfound unhashable key" } }
+                    put(mut pairs, move key, move val, true)
+                }
+                at = doc.next_child(id, v)
+            }
+            for p in merged { put(mut pairs, p.key.clone(), p.val.clone(), false) }
+            .Map(pairs)
+        }
+        .Scalar => {
+            let text = doc.as_str(id) ?? ""
+            let tag = if doc.tag(id) is .Some(t) { std.text.from_utf8_lossy(t) } else { "" }
+            if tag == "!!str" || tag == "tag:yaml.org,2002:str" || tag == "!" { return .Str(text) }
+            if tag.len() > 0 { fail BadYaml { why: "could not determine a constructor for the tag '$tag'" } }
+            if !(doc.scalar_style(id) is .Plain) { return .Str(text) }
+            if text == "=" || text == "<<" { fail BadYaml { why: "could not determine a constructor for the tag 'tag:yaml.org,2002:${if text == "=" { "value" } else { "merge" }}'" } }
+            let v = scalar(text)
+            if v is .Date(s) { check_date(s)? }
+            v
+        }
+    }
+}
+
+/// `<<`: a map or a list of maps, where the first one with a key wins.
+fn merge(mut into: Vec<Pair>, from: Value) fails { BadYaml } {
+    match from {
+        .Map(pairs) => { for p in pairs { put(mut into, p.key.clone(), p.val.clone(), false) } }
+        .List(items) => { for x in items { merge(mut into, x)? } }
+        _ => fail BadYaml { why: "expected a mapping or list of mappings for merging" }
+    }
+}
+
+fn put(mut pairs: Vec<Pair>, move key: Value, move val: Value, replace: bool) {
+    let name = key.repr()
+    for i in 0..pairs.len() {
+        if pairs[i].key.repr() == name {
+            if replace { pairs[i].val = move val }
+            return
+        }
+    }
+    pairs.push(Pair { key: move key, val: move val })
+}
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Every byte from `at` on is a digit below `base` or an underscore, and there is at least one.
+fn all_digits(s: str, at: u64, base: u8) -> bool {
+    if at >= s.len() { return false }
+    for i in at..s.len() {
+        let c = s.byte(i)
+        let v: u8 = if digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else if c == '_' { 0 } else { 99 }
+        if v >= base { return false }
+    }
+    true
+}
+
+/// `:59` groups after a leading number: YAML 1.1 base 60.
+fn sexagesimal(s: str, from: u64) -> Option<u64> {
+    let i = from
+    let groups: u64 = 0
+    while i < s.len() && s.byte(i) == ':' {
+        let n: u64 = 0
+        while i + 1 + n < s.len() && n < 2 && digit(s.byte(i + 1 + n)) { n += 1 }
+        if n == 0 || (n == 2 && s.byte(i + 1) > '5') { return .None }
+        i += 1 + n
+        groups += 1
+    }
+    if groups == 0 { .None } else { .Some(i) }
+}
+
+/// Whether plain `s` stays text, so that it needs no quotes.
+pub fn reads_as_text(s: str) -> bool { s != "=" && s != "<<" && scalar(s) is .Str(_) }
+
+/// Digits below `base`, with underscores between them.
+fn number(s: str, base: u64) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '_' { continue }
+        let d = (if digit(c) { c - '0' } else if c >= 'a' { c - 'a' + 10 } else { c - 'A' + 10 }).to_u64()
+        n = try { n.checked_mul(base)?.checked_add(d)? } catch { _ => return .None }
+    }
+    .Some(n)
+}
+
+/// A YAML 1.1 integer the way Python prints it.
+fn integer(s: str) -> Value {
+    let negative = s.starts_with("-")
+    let t = if negative || s.starts_with("+") { s[1..].clone() } else { s.clone() }
+    let n: Option<u64> = .None
+    if t.starts_with("0b") { n = number(t[2..], 2) }
+    else if t.starts_with("0x") { n = number(t[2..], 16) }
+    else if t.contains(":") {
+        n = .Some(0)
+        for part in t.split(":") {
+            n = if n is .Some(a) && number(part, 10) is .Some(b) && a < 1_000_000_000_000 { .Some(a * 60 + b) } else { .None }
+        }
+    }
+    else if t.len() > 1 && t.byte(0) == '0' { n = number(t[1..], 8) }
+    else { n = number(t, 10) }
+    let .Some(v) = n else { return .Int(s.clone()) }
+    .Int(if negative && v > 0 { "-$v" } else { "$v" })
+}
+
+fn scalar(s: str) -> Value {
+    match s {
+        "" | "~" | "null" | "Null" | "NULL" => return .Null
+        "yes" | "Yes" | "YES" | "true" | "True" | "TRUE" | "on" | "On" | "ON" => return .Bool(true)
+        "no" | "No" | "NO" | "false" | "False" | "FALSE" | "off" | "Off" | "OFF" => return .Bool(false)
+        _ => {}
+    }
+    let first = s.byte(0)
+    if !(digit(first) || first == '-' || first == '+' || first == '.') { return .Str(s.clone()) }
+    let at: u64 = if first == '-' || first == '+' { 1 } else { 0 }
+    let rest = s[at..]
+    if rest == ".inf" || rest == ".Inf" || rest == ".INF" { return .Float(s.clone()) }
+    if s == ".nan" || s == ".NaN" || s == ".NAN" { return .Float("nan") }
+    if rest.len() == 0 { return .Str(s.clone()) }
+    if is_date(s) { return .Date(s.clone()) }
+    if rest.starts_with("0b") && all_digits(rest, 2, 2) { return integer(s) }
+    if rest.starts_with("0x") && all_digits(rest, 2, 16) { return integer(s) }
+    let i: u64 = 0
+    while i < rest.len() && (digit(rest.byte(i)) || (i > 0 && rest.byte(i) == '_')) { i += 1 }
+    if i == rest.len() {
+        // A leading zero makes it octal, so `08` stays text.
+        if rest.byte(0) != '0' || rest.len() == 1 || all_digits(rest, 1, 8) { return integer(s) }
+        return .Str(s.clone())
+    }
+    if i > 0 && rest.byte(i) == ':' {
+        let .Some(end) = sexagesimal(rest, i) else { return .Str(s.clone()) }
+        if end == rest.len() { return if rest.byte(0) != '0' { integer(s) } else { .Str(s.clone()) } }
+        if rest.byte(end) != '.' { return .Str(s.clone()) }
+        for k in (end + 1)..rest.len() { if !digit(rest.byte(k)) && rest.byte(k) != '_' { return .Str(s.clone()) } }
+        return .Float(s.clone())
+    }
+    if rest.byte(i) != '.' || (i == 0 && (at > 0 || rest.len() < 2 || !digit(rest.byte(1)))) { return .Str(s.clone()) }
+    i += 1
+    while i < rest.len() && (digit(rest.byte(i)) || rest.byte(i) == '_') { i += 1 }
+    if i == rest.len() { return .Float(s.clone()) }
+    // YAML 1.1 wants a sign in the exponent.
+    if (rest.byte(i) == 'e' || rest.byte(i) == 'E') && i + 2 < rest.len() && (rest.byte(i + 1) == '-' || rest.byte(i + 1) == '+') {
+        for k in (i + 2)..rest.len() { if !digit(rest.byte(k)) { return .Str(s.clone()) } }
+        return .Float(s.clone())
+    }
+    .Str(s.clone())
+}
+
+/// A date and time in parts: year, month, day and, with a time, hour, minute, second, fraction, zone.
+fn timestamp(s: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    // Between `least` and `most` digits, into `out`.
+    let ranges: [(u64, u64); 6] = [(4, 4), (1, 2), (1, 2), (1, 2), (2, 2), (2, 2)]
+    for part in 0..6 {
+        if part == 3 {
+            if i == s.len() { return if s.len() == 10 { .Some(out) } else { .None } }
+            let from = i
+            if s.byte(i) == 'T' || s.byte(i) == 't' { i += 1 } else { while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 } }
+            if i == from { return .None }
+        } else if part > 0 {
+            if i >= s.len() || s.byte(i) != (if part < 3 { '-' } else { ':' }) { return .None }
+            i += 1
+        }
+        let from = i
+        let (least, most) = ranges[part]
+        while i < s.len() && i - from < most && digit(s.byte(i)) { i += 1 }
+        if i - from < least { return .None }
+        out.push(s[from..i].clone())
+    }
+    let from = i
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        while i < s.len() && digit(s.byte(i)) { i += 1 }
+        out.push(s[from + 1..i].clone())
+    } else { out.push("") }
+    let zone = s[i..].trim().clone()
+    out.push(zone.clone())
+    if i < s.len() && zone.len() == 0 { return .None }
+    if zone.len() == 0 || zone == "Z" { return .Some(out) }
+    if zone.byte(0) != '+' && zone.byte(0) != '-' { return .None }
+    let offset = zone[1..].clone()
+    let parts: Vec<str> = [p.clone() for p in offset.split(":")]
+    let good = parts.len() <= 2 && parts[0].len() >= 1 && parts[0].len() <= 2 && (parts.len() == 1 || parts[1].len() == 2)
+    if !good { return .None }
+    for p in parts { for k in 0..p.len() { if !digit(p.byte(k)) { return .None } } }
+    .Some(out)
+}
+
+fn is_date(s: str) -> bool { s.len() >= 8 && timestamp(s).is_some() }
+
+/// Python's name for the type, for error messages.
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Null => "NoneType"
+        .Bool(_) => "bool"
+        .Int(_) => "int"
+        .Float(_) => "float"
+        .Date(s) => if s.len() > 10 { "datetime" } else { "date" }
+        .Str(_) => "str"
+        .List(_) => "list"
+        .Map(_) => "dict"
+    }
+}
+
+/// A number or a date as YAML writes it.
+pub fn Value.plain_number(v: Value) -> str {
+    if v is .Date(s) { return s.clone() }
+    if v is .Float(_) {
+        let s = v.repr()
+        // YAML 1.1 wants a point in front of the exponent.
+        return match s { "inf" => ".inf", "-inf" => "-.inf", "nan" => ".nan", _ => if s.contains("e") && !s.contains(".") { s.replace("e", ".0e") } else { s } }
+    }
+    v.repr()
+}
+
+pub fn text(s: str) -> Value { .Str(s.clone()) }
+
+pub fn pair(key: str, move val: Value) -> Pair { Pair { key: .Str(key.clone()), val: move val } }
+
+/// `v` with the keys of `over` on top.
+pub fn Value.merged(v: Value, over: Value) -> Value {
+    if v is .Map(a) && over is .Map(b) {
+        let pairs = a.clone()
+        for p in b { put(mut pairs, p.key.clone(), p.val.clone(), true) }
+        return .Map(pairs)
+    }
+    over.clone()
+}
+
+/// The text at `key`, or nothing.
+pub fn Value.word(v: Value, key: str) -> str { if v.at(key) is .Some(x) && x is .Str(s) { s.clone() } else { "" } }
+
+/// The text items at `key`.
+pub fn Value.words(v: Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.at(key) is .Some(x) && x is .List(items) { for i in items { if i is .Str(s) { out.push(s.clone()) } } }
+    out
+}
+
+pub fn Value.items(v: Value) -> Vec<Value> { if v is .List(items) { items.clone() } else { [] } }
+
+/// Refuses days that no calendar has, as Python does.
+fn check_date(s: str) fails { BadYaml } {
+    let .Some(parts) = timestamp(s) else { return }
+    let n: Vec<u64> = [std.num.parse_u64(p) ?? 0 for p in parts]
+    if n[0] == 0 { fail BadYaml { why: "year 0 is out of range" } }
+    if n[1] < 1 || n[1] > 12 { fail BadYaml { why: "month must be in 1..12" } }
+    let leap = (n[0] % 4 == 0 && n[0] % 100 != 0) || n[0] % 400 == 0
+    let most: u64 = match n[1] { 2 => if leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+    if n[2] < 1 || n[2] > most { fail BadYaml { why: "day is out of range for month" } }
+    if n.len() < 6 { return }
+    if n[3] > 23 { fail BadYaml { why: "hour must be in 0..23" } }
+    if n[4] > 59 { fail BadYaml { why: "minute must be in 0..59" } }
+    if n[5] > 59 { fail BadYaml { why: "second must be in 0..59" } }
+}
+
+/// `repr` of a date, or of a date with a time.
+fn moment(s: str) -> str {
+    let .Some(parts) = timestamp(s) else { return repr(s) }
+    let shown: Vec<str> = ["${std.num.parse_u64(p) ?? 0}" for p in parts.slice(0, std.num.min(parts.len(), 6))]
+    if parts.len() == 3 { return "datetime.date(${std.text.join(shown, ", ")})" }
+    let micro = std.num.parse_u64("${parts[6]}000000"[0..6]) ?? 0
+    if micro > 0 { shown.push("$micro") } else if shown[5] == "0" { let _ = shown.pop() ?? "" }
+    let zone = parts[7].clone()
+    if zone.len() > 0 {
+        let offset = zone[1..].clone()
+        let hm: Vec<str> = [p.clone() for p in offset.split(":")]
+        let seconds = (std.num.parse_u64(hm[0]) ?? 0) * 3600 + (if hm.len() > 1 { std.num.parse_u64(hm[1]) ?? 0 } else { 0 }) * 60
+        shown.push(if zone == "Z" || seconds == 0 { "tzinfo=datetime.timezone.utc" }
+            else if zone.starts_with("-") { "tzinfo=datetime.timezone(datetime.timedelta(days=-1, seconds=${if seconds < 86400 { 86400 - seconds } else { 0 }}))" }
+            else { "tzinfo=datetime.timezone(datetime.timedelta(seconds=$seconds))" })
+    }
+    "datetime.datetime(${std.text.join(shown, ", ")})"
+}
+
+/// A YAML 1.1 fraction the way Python prints it.
+fn float(s: str) -> str {
+    let negative = s.starts_with("-")
+    let t = ""
+    for i in (if negative || s.starts_with("+") { 1u64 } else { 0u64 })..s.len() { if s.byte(i) != '_' { t.push(s[i..i + 1]) } }
+    let sign = if negative { "-" } else { "" }
+    if t.lower() == ".inf" { return "${sign}inf" }
+    if t.lower() == ".nan" || t == "nan" { return "nan" }
+    let x: f64 = 0.0
+    for part in t.split(":") { x = x * 60.0 + (std.num.parse_f64(if part.starts_with(".") { "0$part" } else { part.clone() }) ?? 0.0) }
+    // The shortest digits, and where the point is.
+    let shown = "$x"
+    let exponent: i64 = 0
+    if precommit.words.index(shown, "e") is .Some(e) {
+        exponent = std.num.parse_i64(if shown[e + 1..].starts_with("+") { shown[e + 2..] } else { shown[e + 1..] }) ?? 0
+        shown = shown[0..e].clone()
+    }
+    let point = precommit.words.index(shown, ".") ?? shown.len()
+    let digits = "${shown[0..point]}${if point < shown.len() { shown[point + 1..] } else { "" }}"
+    let at = point.to_i64() + exponent
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits.byte(from) == '0' { from += 1; at -= 1 }
+    let to = digits.len()
+    while to > from + 1 && digits.byte(to - 1) == '0' { to -= 1 }
+    digits = digits[from..to].clone()
+    if digits == "0" { return "${sign}0.0" }
+    let n = digits.len().to_i64()
+    if at > 16 || at < -3 {
+        let e = at - 1
+        let size = if e < 0 { 0 - e } else { e }
+        return "$sign${digits[0..1]}${if n > 1 { "." } else { "" }}${digits[1..]}e${if e < 0 { "-" } else { "+" }}${if size < 10 { "0" } else { "" }}$size"
+    }
+    if at <= 0 { return "${sign}0.${std.text.repeat("0", (0 - at).to_u64())}$digits" }
+    if at >= n { return "$sign$digits${std.text.repeat("0", (at - n).to_u64())}.0" }
+    "$sign${digits[0..at.to_u64()]}.${digits[at.to_u64()..]}"
+}
+
+/// Python's `repr`.
+pub fn Value.repr(v: Value) -> str {
+    match v {
+        .Null => "None"
+        .Bool(b) => if b { "True" } else { "False" }
+        .Int(s) => s.clone()
+        .Float(s) => float(s)
+        .Date(s) => moment(s)
+        .Str(s) => repr(s)
+        .List(items) => {
+            let parts: Vec<str> = []
+            for x in items { parts.push(x.repr()) }
+            "[${std.text.join(parts, ", ")}]"
+        }
+        .Map(pairs) => {
+            let parts: Vec<str> = []
+            for p in pairs { parts.push("${p.key.repr()}: ${p.val.repr()}") }
+            "{${std.text.join(parts, ", ")}}"
+        }
+    }
+}
+
+/// `str(v)`: like `repr`, but text has no quotes.
+pub fn Value.plain(v: Value) -> str {
+    if v is .Str(s) { s.clone() } else { v.repr() }
+}
+
+pub fn repr(s: str) -> str {
+    let q = if s.contains("'") && !s.contains("\"") { "\"" } else { "'" }
+    let out = q.clone()
+    for c in s.chars() {
+        if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else if c == '\'' && q == "'" { out.push("\\'") }
+        else if c < 32 || c == 127 {
+            let hex = "0123456789abcdef"
+            let hi = (c / 16).to_u64()
+            let lo = (c % 16).to_u64()
+            out.push("\\x${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        } else { out.push(std.text.from_scalar(c)) }
+    }
+    out.push(q)
+    out
+}
+
+/// The value at `key`, if `v` is a map that has it.
+pub fn Value.at(v: Value, key: str) -> Option<Value> {
+    if v is .Map(pairs) {
+        for i in 0..pairs.len() {
+            if pairs[i].key is .Str(k) && k == key { return .Some(pairs[i].val.clone()) }
+        }
+    }
+    .None
+}

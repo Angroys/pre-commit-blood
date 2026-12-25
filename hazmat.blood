@@ -1,0 +1,48 @@
+/// `hazmat`: small tools for a hook's `entry`.
+namespace precommit.hazmat
+
+/// Splits at the last `--`: the command, and the file names that follow it.
+fn parts(cmd: Vec<str>) -> (Vec<str>, Vec<str>) fails { precommit.fault.Failure } {
+    let at = cmd.len()
+    while at > 0 && cmd[at - 1] != "--" { at -= 1 }
+    if at == 0 { fail precommit.fault.plain(1, "hazmat entry must end with `--`") }
+    (cmd.slice(0, at - 1), cmd.slice(at, cmd.len()))
+}
+
+fn ready(s: precommit.proc.Setup, cmd: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    if cmd.len() == 0 { fail precommit.fault.unexpected("IndexError", "tuple index out of range") }
+    try { precommit.proc.resolve(s, cmd)? } catch { precommit.proc.NoProgram { why } => fail precommit.fault.unexpected("ExecutableNotFoundError", why) }
+}
+
+fn call(s: precommit.proc.Setup, cmd: Vec<str>, cwd: str) -> i64 needs { std.sys.Process } { s.show(cmd, cwd, .None) }
+
+/// An exit status as the shell sees it.
+pub fn status(code: i64) -> u8 { (((code % 256) + 256) % 256).to_u8() }
+
+pub fn run(s: precommit.proc.Setup, tool: str, subdir: str, cmd: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } fails { precommit.fault.Failure } {
+    match tool {
+        "ignore-exit-code" => { let _ = call(s, ready(s, cmd)?, ""); 0 }
+        "n1" => {
+            let (command, names) = parts(cmd)?
+            let full = ready(s, command)?
+            let code: i64 = 0
+            for n in names { code = code | call(s, precommit.words.both(full, [n.clone()]), "") }
+            status(code)
+        }
+        _ => {
+            let (command, names) = parts(cmd)?
+            let prefix = "$subdir/"
+            let short: Vec<str> = []
+            for n in names {
+                if !n.starts_with(prefix) { fail precommit.fault.plain(1, "unexpected file without prefix=${precommit.value.repr(prefix)}: $n") }
+                short.push(n[prefix.len()..].clone())
+            }
+            status(call(s, precommit.words.both(ready(s, command)?, short), subdir))
+        }
+    }
+}
+
+test "the last -- counts" {
+    let p = parts(["a", "--", "b", "--", "f"])?
+    assert p.0 == ["a", "--", "b"] && p.1 == ["f"] && status(-9) == 247
+}

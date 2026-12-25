@@ -1,0 +1,190 @@
+/// `migrate-config`: rewrites old spellings in a configuration and leaves the rest of the text alone.
+namespace precommit.migrate
+
+struct Edit { from: u64, to: u64, text: str }
+
+/// Where the scalar `id` is in the text, with its quotes.
+///
+/// The parser does not tell, but it reads a scalar's bytes out of any text of the same length: here
+/// texts whose bytes count up. A scalar with escapes has no bytes there, and is left alone.
+struct Finder { doc: yaml.Doc, text: str, planes: Vec<Vec<u8>> }
+
+fn Finder.new(text: str) -> Finder fails { yaml.Error } {
+    let doc = yaml.Doc.new()
+    let scratch = yaml.ParseScratch.new()
+    yaml.Doc.parse_view_into(std.bytes.of_str(text), mut scratch, mut doc)?
+    let planes: Vec<Vec<u8>> = []
+    for p in 0..3 {
+        let plane: Vec<u8> = Vec.with_capacity(text.len())
+        for i in 0..text.len() { plane.push(((i >> (p * 8)) & 0xFF).to_u8()) }
+        planes.push(plane)
+    }
+    Finder { doc, text: text.clone(), planes }
+}
+
+fn Finder.word(f: Finder, id: yaml.NodeId) -> str { f.doc.as_str_with(std.bytes.of_str(f.text), id) ?? "" }
+
+fn Finder.place(f: Finder, id: yaml.NodeId) -> Option<(u64, u64)> {
+    let word = f.word(id)
+    if word.len() == 0 { return .None }
+    let at: u64 = 0
+    for p in 0..3 {
+        let b = f.doc.as_bytes_with(f.planes[p], id)
+        if b.len() != word.len() { return .None }
+        at += b[0].to_u64() << (p * 8)
+    }
+    let end = at + word.len()
+    if end > f.text.len() || !std.slice.eq(std.bytes.of_str(f.text)[at..end], std.bytes.of_str(word)) { return .None }
+    match f.doc.scalar_style(id) {
+        .Plain => .Some((at, end))
+        .Single | .Double => if at > 0 { .Some((at - 1, end + 1)) } else { .None }
+        _ => .None
+    }
+}
+
+/// The node itself, or what an alias stands for.
+fn Finder.real(f: Finder, id: yaml.NodeId) -> yaml.NodeId { if f.doc.kind(id) is .Alias { f.doc.resolve(id) ?? id } else { id } }
+
+/// The keys called `name` and their values.
+fn Finder.pairs(f: Finder, map: yaml.NodeId, name: str) -> Vec<(yaml.NodeId, yaml.NodeId)> {
+    let out: Vec<(yaml.NodeId, yaml.NodeId)> = []
+    let m = f.real(map)
+    if !(f.doc.kind(m) is .Map) { return out }
+    let at = f.doc.first_child(m)
+    while at is .Some(k) {
+        let .Some(v) = f.doc.next_child(m, k) else { break }
+        if f.doc.kind(f.real(k)) is .Scalar && f.word(f.real(k)) == name { out.push((f.real(k), f.real(v))) }
+        at = f.doc.next_child(m, v)
+    }
+    out
+}
+
+/// The items of the lists at `name`.
+fn Finder.items(f: Finder, map: yaml.NodeId, name: str) -> Vec<yaml.NodeId> {
+    let out: Vec<yaml.NodeId> = []
+    for p in f.pairs(map, name) {
+        if !(f.doc.kind(p.1) is .Seq) { continue }
+        let at = f.doc.first_child(p.1)
+        while at is .Some(i) { out.push(f.real(i)); at = f.doc.next_child(p.1, i) }
+    }
+    out
+}
+
+fn Finder.edit(f: Finder, id: yaml.NodeId, text: str, mut edits: Vec<Edit>) {
+    let .Some(p) = f.place(id) else { return }
+    // An alias leads to a place that may be on the list already.
+    for e in edits { if e.from == p.0 { return } }
+    let mark = match f.doc.scalar_style(id) { .Single => "'", .Double => "\"", _ => "" }
+    edits.push(Edit { from: p.0, to: p.1, text: "$mark$text$mark" })
+}
+
+fn Finder.stage(f: Finder, id: yaml.NodeId, mut edits: Vec<Edit>) {
+    if !(f.doc.kind(id) is .Scalar) { return }
+    let w = f.word(id)
+    if w == "commit" || w == "push" || w == "merge-commit" { f.edit(id, "pre-$w", mut edits) }
+}
+
+fn spellings(text: str) -> str {
+    let pads: Vec<(u64, u64)> = []
+    let f = try { Finder.new(text)? } catch { yaml.Error { .. } => {
+        let (wide, moved) = precommit.value.padded(text)
+        pads = moved
+        try { Finder.new(wide)? } catch { yaml.Error { .. } => return text.clone() }
+    } }
+    let .Some(root) = f.doc.doc_root(0) else { return text.clone() }
+    let edits: Vec<Edit> = []
+    for s in f.items(root, "default_stages") { f.stage(s, mut edits) }
+    for repo in f.items(root, "repos") {
+        for p in f.pairs(repo, "sha") { f.edit(p.0, "rev", mut edits) }
+        for hook in f.items(repo, "hooks") {
+            for p in f.pairs(hook, "language") { if f.doc.kind(p.1) is .Scalar && f.word(p.1) == "python_venv" { f.edit(p.1, "python", mut edits) } }
+            for s in f.items(hook, "stages") { f.stage(s, mut edits) }
+        }
+    }
+    edits.sort_by { a, b => a.from.cmp(b.from) }
+    let out = ""
+    let at: u64 = 0
+    for e in edits {
+        let extra: u64 = 0
+        for p in pads { if p.0 <= e.from { extra += p.1 } }
+        out.push(text[at..e.from - extra])
+        out.push(e.text)
+        at = e.to - extra
+    }
+    out.push(text[at..])
+    out
+}
+
+/// A list at the top becomes the value of `repos`.
+fn map_at_top(text: str) -> str {
+    if !((try { precommit.value.parse(text)? } catch { _ => return text.clone() }) is .List(_)) { return text.clone() }
+    let at: u64 = 0
+    while at < text.len() {
+        let end = if precommit.words.index(text[at..], "\n") is .Some(i) { at + i + 1 } else { text.len() }
+        let line = text[at..end].clone()
+        if !(line.starts_with("#") || line.starts_with("---") || line.trim().len() == 0) { break }
+        at += line.len()
+    }
+    let rest = text[at..].clone()
+    let simple = "${text[0..at]}repos:\n$rest"
+    if (try { let _ = precommit.value.parse(simple)?; true } catch { _ => false }) { return simple }
+    let deeper = "${text[0..at]}repos:\n"
+    for line in rest.split("\n") {
+        if line.trim().len() > 0 { deeper.push("    ") }
+        deeper.push(line)
+        deeper.push("\n")
+    }
+    deeper[0..deeper.len() - 1].clone()
+}
+
+pub fn migrated(text: str) -> str { spellings(map_at_top(text)) }
+
+/// Migrates the file `path`.
+pub fn run(path: str, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { precommit.fault.Failure } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail unreadable(path, e) }
+    let text = std.text.from_utf8_lossy(bytes).replace("\r\n", "\n")
+    try { let _ = precommit.value.parse(text)? } catch {
+        precommit.value.BadYaml { why } => fail precommit.fault.fatal("InvalidConfigError", "\n==> File $path\n=====> $why")
+    }
+    let new = migrated(text)
+    if new != text {
+        save(path, new)?
+        precommit.proc.say("Configuration has been migrated.")
+    } else if !quiet { precommit.proc.say("Configuration is already migrated.") }
+    0
+}
+
+pub fn unreadable(path: str, e: std.sys.IoError) -> precommit.fault.Failure {
+    if e.kind is .NotFound { precommit.fault.unexpected("FileNotFoundError", "[Errno 2] No such file or directory: ${precommit.value.repr(path)}") } else { precommit.fault.io(e) }
+}
+
+/// Replaces a file's text and keeps its mode; a link stays a link.
+pub fn save(path: str, text: str) needs { std.sys.Fs } fails { precommit.fault.Failure } {
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        let bad: Option<std.sys.IoError> = .None
+        try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))? } catch { e => { bad = .Some(e) } }
+        std.sys.Fs.close_quiet(move fd)
+        if bad is .Some(e) { fail e }
+    } catch { e => fail precommit.fault.io(e) }
+}
+
+test "a list at the top" {
+    assert migrated("- repo: a\n") == "repos:\n- repo: a\n"
+    assert migrated("# c\n---\n\n- repo: a\n") == "# c\n---\n\nrepos:\n- repo: a\n"
+    assert migrated("[{repo: a}]\n") == "repos:\n    [{repo: a}]\n" || migrated("[{repo: a}]\n") == "repos:\n[{repo: a}]\n"
+}
+
+test "old spellings" {
+    let old = "default_stages: [commit, 'push', manual]\nrepos:\n-   repo: a  # sha: x\n    \"sha\": v1\n    hooks:\n    -   id: x\n        language: python_venv\n        stages: [\"merge-commit\", pre-push]\n"
+    let new = "default_stages: [pre-commit, 'pre-push', manual]\nrepos:\n-   repo: a  # sha: x\n    \"rev\": v1\n    hooks:\n    -   id: x\n        language: python\n        stages: [\"pre-merge-commit\", pre-push]\n"
+    assert migrated(old) == new && migrated(new) == new
+}
+
+test "an alias is changed once" {
+    assert migrated("repos:\n- hooks:\n  - {id: a, stages: &s [push]}\n  - {id: b, stages: *s}\n") == "repos:\n- hooks:\n  - {id: a, stages: &s [pre-push]}\n  - {id: b, stages: *s}\n"
+}
+
+test "lists that end in the first column" {
+    assert migrated("repos: [{\nrepo: a,\nsha: b,\n}]\n") == "repos: [{\nrepo: a,\nrev: b,\n}]\n"
+}

@@ -1,0 +1,291 @@
+/// The command line, as Python's `argparse` reads it.
+namespace precommit.cli
+
+/// The program ends here: with help, or because an argument is wrong.
+pub struct Exit { pub code: u8, pub out: str, pub err: str }
+
+@derive(Copy, Eq)
+enum Takes { Nothing, One, Many }
+
+struct Option_ { names: Vec<str>, takes: Takes }
+
+pub struct Args {
+    pub command: str
+    /// Each option that was given, by its first name, with its values in order.
+    options: Map<str, Vec<str>>
+    pub words: Vec<str>
+    /// What follows for another program.
+    pub rest: Vec<str>
+    pub color: str
+}
+
+pub fn Args.has(a: Args, name: str) -> bool { a.options.contains(name) }
+
+/// The last value of an option, or nothing.
+pub fn Args.value(a: Args, name: str) -> str {
+    let all = a.options.get(name) ?? []
+    if all.len() > 0 { all[all.len() - 1].clone() } else { "" }
+}
+
+pub fn Args.values(a: Args, name: str) -> Vec<str> { (a.options.get(name) ?? []).clone() }
+
+const COMMANDS: [str; 18] = ["autoupdate", "clean", "gc", "hazmat", "init-templatedir", "install", "install-hooks", "migrate-config", "run", "sample-config", "try-repo", "uninstall", "validate-config", "validate-manifest", "restore", "help", "hook-impl", "meta-hook"]
+
+fn flag(names: str) -> Option_ { Option_ { names: names.split(" "), takes: .Nothing } }
+fn one(names: str) -> Option_ { Option_ { names: names.split(" "), takes: .One } }
+
+fn run_options() -> Vec<Option_> {
+    [
+        flag("--verbose -v"), flag("--all-files -a"), Option_ { names: ["--files"], takes: .Many }, flag("--show-diff-on-failure"), flag("--fail-fast")
+        one("--hook-stage"), one("--remote-branch"), one("--local-branch"), one("--from-ref --source -s"), one("--to-ref --origin -o")
+        one("--pre-rebase-upstream"), one("--pre-rebase-branch"), one("--commit-msg-filename"), one("--prepare-commit-message-source")
+        one("--commit-object-name"), one("--remote-name"), one("--remote-url"), one("--checkout-type"), one("--is-squash-merge"), one("--rewrite-command")
+    ]
+}
+
+fn options_of(command: str) -> Vec<Option_> {
+    let out: Vec<Option_> = [flag("-h --help")]
+    if command == "" { out.push(flag("-V --version")); return out }
+    if command == "help" || command == "meta-hook" { return out }
+    out.push(one("--color"))
+    let config = one("-c --config")
+    let types = one("-t --hook-type")
+    match command {
+        "autoupdate" => { out.push(config); out.push(flag("--bleeding-edge")); out.push(flag("--freeze")); out.push(one("--repo")); out.push(one("-j --jobs")) }
+        "init-templatedir" => { out.push(config); out.push(flag("--no-allow-missing-config")); out.push(types) }
+        "install" => { out.push(config); out.push(flag("-f --overwrite")); out.push(flag("--install-hooks")); out.push(types); out.push(flag("--allow-missing-config")) }
+        "install-hooks" | "migrate-config" | "restore" => out.push(config)
+        "uninstall" => { out.push(config); out.push(types) }
+        "run" => { out.push(config); for o in run_options() { out.push(o.clone()) } }
+        "try-repo" => { out.push(config); out.push(one("--ref --rev")); for o in run_options() { out.push(o.clone()) } }
+        "hook-impl" => { out.push(config); out.push(one("--hook-type")); out.push(one("--hook-dir")); out.push(flag("--skip-on-missing-config")) }
+        _ => {}
+    }
+    out
+}
+
+/// How many plain words a command takes, at least and at most, and their names.
+fn words_of(command: str) -> (u64, u64, Vec<str>) {
+    match command {
+        "init-templatedir" => (1, 1, ["directory"])
+        "try-repo" => (1, 2, ["repo"])
+        "run" | "help" => (0, 1, [])
+        "validate-config" | "validate-manifest" | "meta-hook" => (0, 1_000_000, [])
+        _ => (0, 0, [])
+    }
+}
+
+fn quoted(all: Vec<str>) -> str {
+    let out: Vec<str> = [precommit.value.repr(x) for x in all]
+    std.text.join(out, ", ")
+}
+
+fn wrong(command: str, why: str) -> Exit {
+    let prog = if command == "" { "pre-commit-blood" } else { "pre-commit-blood $command" }
+    Exit { code: 2, out: "", err: "${precommit.help.texts(command).0}$prog: error: $why\n" }
+}
+
+fn helped(command: str) -> Exit {
+    let t = precommit.help.texts(command)
+    Exit { code: 0, out: "${t.0}${t.1}", err: "" }
+}
+
+/// The option that `name` means: itself, or the only one that starts with it.
+fn meant(command: str, all: Vec<Option_>, name: str) -> Option<Option_> fails { Exit } {
+    for o in all { if o.names.contains(name) { return .Some(o.clone()) } }
+    if !name.starts_with("--") { return .None }
+    let names: Vec<str> = []
+    let found: Option<Option_> = .None
+    for o in all { for n in o.names { if n.starts_with(name) { names.push(n.clone()); found = .Some(o.clone()) } } }
+    if names.len() > 1 { fail wrong(command, "ambiguous option: $name could match ${std.text.join(names, ", ")}") }
+    found
+}
+
+/// Whether an argument looks like an option.
+fn dashed(arg: str) -> bool {
+    if arg.len() < 2 || arg.byte(0) != '-' || arg.contains(" ") { return false }
+    // A negative number is a value.
+    let digits = true
+    for i in 1..arg.len() { let b = arg.byte(i); if !((b >= '0' && b <= '9') || b == '.') { digits = false } }
+    !digits
+}
+
+fn choice(command: str, o: Option_, v: str, allowed: Vec<str>) fails { Exit } {
+    if !allowed.contains(v) { fail wrong(command, "argument ${std.text.join(o.names, "/")}: invalid choice: ${precommit.value.repr(v)} (choose from ${quoted(allowed)})") }
+}
+
+fn color_ok(command: str, v: str) fails { Exit } {
+    if v != "auto" && v != "always" && v != "never" { fail wrong(command, "argument --color: invalid use_color value: ${precommit.value.repr(v)}") }
+}
+
+/// Checks a value and answers it as it should be kept.
+fn checked(command: str, o: Option_, v: str) -> str fails { Exit } {
+    match o.names[0] {
+        "--color" => color_ok(command, v)?
+        "-t" => choice(command, o, v, precommit.config.hook_types())?
+        "--hook-stage" => {
+            if precommit.config.stage(v) is .Some(s) { return s }
+            choice(command, o, v, precommit.config.stages())?
+        }
+        "-j" => { let _ = try { std.num.parse_u64(v.trim())? } catch { _ => fail wrong(command, "argument -j/--jobs: invalid int value: ${precommit.value.repr(v)}") } }
+        _ => {}
+    }
+    v.clone()
+}
+
+/// Reads the arguments after the program's name. `color` is the default for `--color`.
+pub fn parse(argv: Vec<str>, color: str) -> Args fails { Exit } {
+    let extra: Vec<str> = []
+    let i: u64 = 0
+    let command = "run"
+    if argv.len() > 0 {
+        command = ""
+        let own = options_of("")
+        while i < argv.len() && command == "" {
+            let arg = argv[i].clone()
+            i += 1
+            if arg == "--" { continue }
+            if !dashed(arg) {
+                let known: Vec<str> = [c.clone() for c in COMMANDS if c != "meta-hook"]
+                if arg != "meta-hook" && !known.contains(arg) { fail wrong("", "argument command: invalid choice: ${precommit.value.repr(arg)} (choose from ${quoted(known)})") }
+                command = arg
+            } else if meant("", own, arg)? is .Some(o) {
+                if o.names[0] == "-h" { fail helped("") }
+                fail Exit { code: 0, out: "pre-commit-blood ${precommit.VERSION}\n", err: "" }
+            } else { extra.push(arg) }
+        }
+        if command == "" { fail wrong("", "unrecognized arguments: ${std.text.join(extra, " ")}") }
+    }
+    let a = Args { command: command.clone(), options: Map.new(), words: [], rest: [], color: color.clone() }
+    if command == "hazmat" { hazmat(mut a, argv, i)?; return a }
+    let all = options_of(command)
+    let (least, most, names) = words_of(command)
+    let given: Vec<str> = []
+    let words = argv.clone()
+    let plain = false
+    while i < words.len() {
+        let arg = words[i].clone()
+        i += 1
+        if command == "hook-impl" && (arg == "--" || !dashed(arg)) {
+            // Its first word is the `--` itself.
+            a.rest = words.slice(i, words.len())
+            break
+        }
+        if arg == "--" && !plain { plain = true; continue }
+        if plain || !dashed(arg) {
+            if a.words.len() < most { a.words.push(arg) } else { extra.push(arg) }
+            continue
+        }
+        let name = arg.clone()
+        let inline: Option<str> = .None
+        if arg.starts_with("--") {
+            if precommit.words.index(arg, "=") is .Some(cut) { name = arg[0..cut].clone(); inline = .Some(arg[cut + 1..].clone()) }
+        } else if arg.len() > 2 { name = arg[0..2].clone(); inline = .Some(arg[2..].clone()) }
+        let .Some(o) = meant(command, all, name)? else { extra.push(arg); continue }
+        let label = std.text.join(o.names, "/")
+        let values: Vec<str> = []
+        match o.takes {
+            .Nothing => {
+                if inline is .Some(more) {
+                    if arg.starts_with("--") { fail wrong(command, "argument $label: ignored explicit argument ${precommit.value.repr(more)}") }
+                    // `-av` is `-a -v`.
+                    let next = "-${more[0..1]}"
+                    if meant(command, all, next)?.is_none() { extra.push("-$more") } else {
+                        i -= 1
+                        words[i] = "-$more"
+                    }
+                }
+            }
+            .One => {
+                if inline is .Some(v) { values.push(if arg.starts_with("--") || !v.starts_with("=") { v.clone() } else { v[1..].clone() }) }
+                else if i < words.len() && !dashed(words[i]) && words[i] != "--" { values.push(words[i].clone()); i += 1 }
+                else { fail wrong(command, "argument $label: expected one argument") }
+            }
+            .Many => {
+                if inline is .Some(v) { values.push(v.clone()) }
+                else { while i < words.len() && !dashed(words[i]) && words[i] != "--" { values.push(words[i].clone()); i += 1 } }
+            }
+        }
+        let first = o.names[0].clone()
+        if first == "-h" { fail helped(command) }
+        for pair in [("--files", "--all-files", "--all-files/-a"), ("--all-files", "--files", "--files")] {
+            if first == pair.0 && given.contains(pair.1) { fail wrong(command, "argument $label: not allowed with argument ${pair.2}") }
+        }
+        if first != "--files" || values.len() > 0 { given.push(first.clone()) }
+        let kept = if o.takes == .Many { [] } else { (a.options.get(first) ?? []).clone() }
+        for v in values { kept.push(checked(command, o, v)?) }
+        a.options.insert(first, kept)
+    }
+    if a.words.len() < least { fail wrong(command, "the following arguments are required: ${std.text.join(names, ", ")}") }
+    if command == "hook-impl" && !a.has("--hook-type") { fail wrong(command, "the following arguments are required: --hook-type") }
+    if a.has("--color") { a.color = a.value("--color") } else if command != "help" && command != "meta-hook" { color_ok(command, color)? }
+    if extra.len() > 0 { fail wrong("", "unrecognized arguments: ${std.text.join(extra, " ")}") }
+    if command == "help" {
+        if a.words.len() == 0 { fail helped("") }
+        let known: Vec<str> = [c.clone() for c in COMMANDS if c != "meta-hook"]
+        if !known.contains(a.words[0]) { fail wrong("", "argument command: invalid choice: ${precommit.value.repr(a.words[0])} (choose from ${quoted(known)})") }
+        fail helped(a.words[0])
+    }
+    a
+}
+
+/// `hazmat TOOL ...`: `words` gets the tool and, for `cd`, the folder.
+fn hazmat(mut a: Args, argv: Vec<str>, from: u64) fails { Exit } {
+    let i = from
+    let tools: Vec<str> = ["cd", "ignore-exit-code", "n1"]
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        i += 1
+        if arg == "-h" || arg == "--help" { fail helped("hazmat") }
+        if arg == "--color" && i < argv.len() { a.color = argv[i].clone(); color_ok("hazmat", a.color)?; i += 1; continue }
+        if arg.starts_with("--color=") { a.color = arg[8..].clone(); color_ok("hazmat", a.color)?; continue }
+        if !tools.contains(arg) {
+            if dashed(arg) { fail wrong("", "unrecognized arguments: $arg") }
+            fail wrong("hazmat", "argument tool: invalid choice: ${precommit.value.repr(arg)} (choose from ${quoted(tools)})")
+        }
+        a.words.push(arg.clone())
+        if i < argv.len() && (argv[i] == "-h" || argv[i] == "--help") { fail helped("hazmat $arg") }
+        if arg == "cd" {
+            if i >= argv.len() { fail wrong("hazmat cd", "the following arguments are required: subdir") }
+            a.words.push(argv[i].clone())
+            i += 1
+        }
+        a.rest = argv.slice(i, argv.len())
+        return
+    }
+}
+
+fn read(line: str) -> Args fails { Exit } { parse(line.split(" "), "auto")? }
+fn refused(line: str) -> str { try { let _ = read(line)?; "" } catch { Exit { err, .. } => err } }
+
+test "arguments" {
+    let p = read("run -av flake --hook-stage=push -cx.yaml -s a --to-ref b")?
+    assert p.has("--all-files") && p.has("--verbose") && p.words == ["flake"] && p.value("--hook-stage") == "pre-push" && p.value("-c") == "x.yaml"
+    assert p.value("--from-ref") == "a" && p.value("--to-ref") == "b"
+    let f = read("run hook --files a b -v")?
+    assert f.values("--files") == ["a", "b"] && f.has("--verbose") && f.words == ["hook"]
+    let h = read("hook-impl --hook-type=pre-push --hook-dir /h -- origin -x")?
+    assert h.rest == ["origin", "-x"] && h.value("--hook-dir") == "/h"
+    assert read("run --al")?.has("--all-files") && read("autoupdate --repo a --repo b")?.values("--repo") == ["a", "b"]
+    let z = read("hazmat cd sub x -- sub/f")?
+    assert z.words == ["cd", "sub"] && z.rest == ["x", "--", "sub/f"]
+}
+
+test "wrong arguments" {
+    assert refused("run --nope").ends_with("pre-commit-blood: error: unrecognized arguments: --nope\n")
+    assert refused("run -c").ends_with("pre-commit-blood run: error: argument -c/--config: expected one argument\n")
+    assert refused("run --re x").contains("ambiguous option: --re could match")
+    assert refused("run -a --files x").contains("argument --files: not allowed with argument --all-files/-a")
+    assert refused("run a b").contains("unrecognized arguments: b") && refused("install -t x").contains("invalid choice: 'x'")
+    assert refused("hook-impl").contains("required: --hook-type") && refused("try-repo").contains("required: repo") && refused("zz").contains("argument command")
+}
+
+/// The configuration to use.
+pub fn Args.config(a: Args) -> str { if a.has("-c") { a.value("-c") } else { precommit.config.FILE } }
+
+/// The same arguments with another `--config`.
+pub fn Args.with_config(a: Args, path: str) -> Args {
+    let b = a.clone()
+    b.options.insert("-c", [path.clone()])
+    b
+}

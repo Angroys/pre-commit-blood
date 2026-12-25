@@ -1,0 +1,71 @@
+/// `repo: meta`: hooks that check the configuration itself.
+namespace precommit.meta
+
+fn files(x: precommit.store.Shop, c: precommit.config.Config) -> (Vec<str>, precommit.run.Files) needs { precommit.native.World } fails { precommit.fault.Failure, precommit.filter.BadRegex } {
+    let names = precommit.run.git_names(x.setup, ["ls-files", "-z", "--deduplicate"])?
+    let found = precommit.run.Files.new(names, precommit.filter.Filter.new(c.files, c.exclude)?)?
+    (names, found)
+}
+
+/// Every hook has to match a file.
+fn apply(x: precommit.store.Shop, path: str, guard: precommit.proc.Guard) -> bool needs { precommit.native.World } fails { precommit.fault.Failure, precommit.filter.BadRegex, precommit.identify.Unreadable } {
+    let c = precommit.store.load(x.setup, path)?
+    let (_, all) = files(x, c)?
+    let memo = precommit.lang.Memo.new()
+    let ok = true
+    for h in precommit.hooks.all(x, c, mut memo, guard)? {
+        if h.always_run || h.language == "fail" || all.pick(h)?.len() > 0 { continue }
+        precommit.proc.say("${h.id} does not apply to this repository")
+        ok = false
+    }
+    ok
+}
+
+/// Whether `exclude` takes away anything that `include` lets in.
+fn useful(names: Vec<str>, include: str, exclude: str) -> bool fails { precommit.filter.BadRegex } {
+    if exclude == "^$$" { return true }
+    let yes = precommit.filter.compile(include)?
+    let no = precommit.filter.compile(exclude)?
+    for n in names { if yes.hits(n)? && no.hits(n)? { return true } }
+    false
+}
+
+fn excludes(x: precommit.store.Shop, path: str) -> bool needs { precommit.native.World } fails { precommit.fault.Failure, precommit.filter.BadRegex, precommit.identify.Unreadable } {
+    let c = precommit.store.load(x.setup, path)?
+    let (names, all) = files(x, c)?
+    let ok = true
+    if !useful(names, "", c.exclude)? {
+        precommit.proc.say("The global exclude pattern ${precommit.value.repr(c.exclude)} does not match any files")
+        ok = false
+    }
+    for r in c.repos {
+        for v in r.hooks {
+            let h = precommit.config.hook(v, "local")
+            if v.at("types").is_none() { h.types = [] }
+            let include = h.files.clone()
+            let exclude = h.exclude.clone()
+            h.files = ""
+            h.exclude = "^$$"
+            if !useful(all.pick(h)?, include, exclude)? {
+                precommit.proc.say("The exclude pattern ${precommit.value.repr(exclude)} for ${h.id} does not match any files")
+                ok = false
+            }
+        }
+    }
+    ok
+}
+
+/// Runs a check in a process of its own, for `run`.
+pub fn run(x: precommit.store.Shop, words: Vec<str>, guard: precommit.proc.Guard) -> u8 needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let paths: Vec<str> = if words.len() > 1 { words.slice(1, words.len()) } else { [precommit.config.FILE] }
+    let code: u8 = 0
+    for p in paths {
+        let ok = try { if words[0] == "check-hooks-apply" { apply(x, p, guard)? } else { excludes(x, p)? } } catch {
+            precommit.filter.BadRegex { why } => fail precommit.fault.unexpected("PatternError", why)
+            precommit.identify.Unreadable { path } => fail precommit.fault.unexpected("OSError", "cannot read $path")
+            precommit.fault.Failure { code: c, kind, text } => fail precommit.fault.Failure { code: c, kind, text }
+        }
+        if !ok { code = 1 }
+    }
+    code
+}

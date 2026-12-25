@@ -1,0 +1,114 @@
+/// `hook-impl`: what the installed scripts call, with git's own arguments for each kind of hook.
+namespace precommit.impl
+
+const ZERO: str = "0000000000000000000000000000000000000000"
+
+pub struct Request {
+    pub hook_type: str = ""
+    pub hook_dir: str = ""
+    pub config: str = precommit.config.FILE
+    pub skip_missing: bool = false
+    pub args: Vec<str> = []
+}
+
+/// Refuses a number of arguments that git never passes.
+fn count(r: Request) fails { precommit.fault.Failure } {
+    let n = r.args.len()
+    let (least, most, what): (u64, u64, str) = match r.hook_type {
+        "commit-msg" | "post-merge" | "post-rewrite" => (1, 1, "1 argument"), "post-checkout" => (3, 3, "3 arguments"), "pre-push" => (2, 2, "2 arguments")
+        "prepare-commit-msg" => (1, 3, "1, 2, or 3 arguments"), "pre-rebase" => (1, 2, "1 or 2 arguments")
+        "post-commit" | "pre-commit" | "pre-merge-commit" => (0, 0, "0 arguments")
+        _ => fail precommit.fault.unexpected("AssertionError", "unexpected hook type: ${r.hook_type}")
+    }
+    if n < least || n > most { fail precommit.fault.plain(1, "hook-impl for ${r.hook_type} expected $what but got $n: ${precommit.lang.listed(r.args)}") }
+}
+
+/// The hook that was there before ours: its code.
+fn legacy(s: precommit.proc.Setup, r: Request, input: std.bytes.Bytes) -> i64 needs { precommit.native.World } {
+    if r.hook_dir.len() == 0 { return 0 }
+    let path = std.path.join(r.hook_dir, "${r.hook_type}.legacy")
+    let argv: Vec<str> = [path]
+    for a in r.args { argv.push(a.clone()) }
+    let env = s.clone()
+    let cmd = try { precommit.proc.resolve(s, argv)? } catch { precommit.proc.NoProgram { .. } => return 0 }
+    env.set("PRE_COMMIT_RUNNING_LEGACY", "1")
+    env.show(cmd, "", .Some(input.clone()))
+}
+
+fn lines(d: precommit.proc.Done) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in d.text().split("\n") { if l.trim().len() > 0 { out.push(l.trim()) } }
+    out
+}
+
+/// Which commits a push adds; none when there is nothing to push.
+fn push(s: precommit.proc.Setup, args: Vec<str>, input: str) -> Option<precommit.run.Options> needs { precommit.native.World } {
+    for line in input.split("\n") {
+        let parts: Vec<str> = []
+        for p in line.split(" ") { if p.len() > 0 { parts.push(p.clone()) } }
+        if parts.len() < 4 { continue }
+        let n = parts.len()
+        let local_sha = parts[n - 3].clone()
+        let remote_sha = parts[n - 1].clone()
+        if local_sha == ZERO { continue }
+        let o = precommit.run.Options { stage: "pre-push", local_branch: std.text.join(parts.slice(0, n - 3), " "), remote_branch: parts[n - 2].clone(), remote_name: args[0].clone(), remote_url: args[1].clone() }
+        if remote_sha != ZERO && s.git(["cat-file", "-e", "$remote_sha^{commit}"]).code == 0 {
+            o.from_ref = remote_sha
+            o.to_ref = local_sha
+            return .Some(o)
+        }
+        let ahead = lines(s.git(["rev-list", local_sha.clone(), "--topo-order", "--reverse", "--not", "--remotes=${args[0]}"]))
+        if ahead.len() == 0 { continue }
+        let roots = lines(s.git(["rev-list", "--max-parents=0", local_sha.clone()]))
+        if roots.contains(ahead[0]) { o.all_files = true; return .Some(o) }
+        o.from_ref = s.git(["rev-parse", "${ahead[0]}^"]).text().trim()
+        o.to_ref = local_sha
+        return .Some(o)
+    }
+    .None
+}
+
+pub fn run(x: precommit.store.Shop, r: Request, git_dir: str) -> u8 needs { precommit.native.World } fails { precommit.fault.Failure } {
+    let s = x.setup.clone()
+    if s.var("PRE_COMMIT_RUNNING_LEGACY").len() > 0 {
+        std.sys.Stdio.eprintln("bug: pre-commit's script is installed in migration mode\nrun `pre-commit install -f --hook-type ${r.hook_type}` to fix this\n\nPlease report this bug at https://github.com/pre-commit/pre-commit/issues")
+        return 1
+    }
+    let input = std.bytes.Bytes.new()
+    if r.hook_type == "pre-push" { input = std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new() }
+    // The earlier hook gets signals itself, so ours are only watched from here on.
+    let before = legacy(s, r, input)
+    let failed: u8 = precommit.hazmat.status(before)
+    if !(std.sys.Fs.exists(r.config) ?? false) {
+        if r.skip_missing || s.var("PRE_COMMIT_ALLOW_NO_CONFIG").len() > 0 {
+            precommit.proc.say("`${r.config}` config file not found. Skipping `pre-commit-blood`.")
+            return failed
+        }
+        precommit.proc.say("No ${r.config} file was found\n- To temporarily silence this, run `PRE_COMMIT_ALLOW_NO_CONFIG=1 git ...`\n- To permanently silence this, install pre-commit-blood with the --allow-missing-config option\n- To uninstall pre-commit-blood run `pre-commit-blood uninstall`")
+        return 1
+    }
+    count(r)?
+    let a = r.args.clone()
+    while a.len() < 3 { a.push("") }
+    let o = precommit.run.Options { stage: r.hook_type.clone() }
+    match r.hook_type {
+        "pre-push" => {
+            let .Some(p) = push(s, a, std.text.from_utf8_lossy(input)) else { return failed }
+            o = p
+        }
+        "commit-msg" => o.commit_msg_filename = a[0].clone()
+        "prepare-commit-msg" => { o.commit_msg_filename = a[0].clone(); o.message_source = a[1].clone(); o.commit_object = a[2].clone() }
+        "post-checkout" => { o.from_ref = a[0].clone(); o.to_ref = a[1].clone(); o.checkout_type = a[2].clone() }
+        "post-merge" => o.squash_merge = a[0].clone()
+        "post-rewrite" => o.rewrite_command = a[0].clone()
+        "pre-rebase" => { o.pre_rebase_upstream = a[0].clone(); o.pre_rebase_branch = a[1].clone() }
+        _ => {}
+    }
+    o.config = r.config.clone()
+    let guard = try { precommit.proc.Guard.open()? } catch { e => fail precommit.fault.io(e) }
+    try {
+        let code = precommit.run.run(x, o, git_dir, x.dir, guard)?
+        guard.close()
+        failed | code
+    } catch { e => { guard.close(); fail e } }
+}
