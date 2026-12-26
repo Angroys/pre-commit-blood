@@ -1,10 +1,8 @@
-# pre-commit-blood
+# pre-commit-blood: a pre-commit alternative in Blood for running Git hooks
 
-A port of [pre-commit](https://github.com/pre-commit/pre-commit) 4.7.0 with the same commands, options, configuration
-files, output and exit codes. One program, written in Blood, that needs `git` but no Python.
+pre-commit-blood is an independent port of [pre-commit](https://github.com/pre-commit/pre-commit) 4.7.0 written in [Blood](https://github.com/anomalyco/blood) with the same commands, options, configuration files, output, and exit codes. It is a single program for developers who want to manage and run pre-commit Git hooks using `git` without needing Python. Blood is pre-alpha (made with 0.0.23) and so is this tool, and it is not made or endorsed by the pre-commit authors.
 
-Blood is pre-alpha (made with 0.0.23), and so is this tool. It is an independent port, not made or endorsed by the
-pre-commit authors.
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -99,3 +97,17 @@ type tables come from identify by Chris Kuehl and Anthony Sottile, and the wordi
 by Anthony Sottile. `template.blood` and `vendor.blood` contain files that pre-commit ships: templates for empty
 packages, renv (MIT, RStudio), rbenv and ruby-build (MIT, Sam Stephenson) and ruby-download (MIT, Etienne Garnier).
 Node.js environments follow nodeenv (BSD, Eugene Kalinin).
+
+## Questions
+
+### Can pre-commit-blood replace pre-commit?
+
+Both Blood 0.0.23 and pre-commit-blood are pre-alpha, and it is an independent port not endorsed by the pre-commit authors. While nothing from pre-commit 4.7.0 is omitted on purpose, Windows is not supported, hooks for conda, Coursier, Dart, Docker, .NET, Go, Haskell, Julia, Lua, R, and Rust were only checked with stand-ins rather than real programs, and Go, Node.js, Ruby, and rustup downloads were not tried. There are also differences such as using venv before virtualenv, omitting Node.js activate scripts and ~/.nodeenvrc, and different wording for YAML errors.
+
+### Can pre-commit-blood share caches and config files with pre-commit?
+
+Yes, it reads the same .pre-commit-config.yaml files and keeps repositories and environments in pre-commit's cache folder ($PRE_COMMIT_HOME, $XDG_CACHE_HOME/pre-commit, or ~/.cache/pre-commit) and database. Either tool can share those environments and replace git hooks installed by the other.
+
+### How fast is pre-commit-blood compared to pre-commit?
+
+In measurements by this project on a busy Apple silicon Mac (median of 3 to 5 runs), pre-commit-blood ran --version in under 0.01 s with 3 MB peak memory versus 0.30 s and 41 MB for pre-commit 4.7.0. Running three hooks with run -a took 0.17 s and 8 MB on 1,000 files versus 1.01 s and 43 MB, and 0.72 s and 11 MB on 10,000 files versus 2.61 s and 46 MB.
